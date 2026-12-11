@@ -66,31 +66,35 @@ describe('internal helper functions', () => {
     }
   })
 
-  it('timedOutSpawn resolves after the piped file is fully written', async () => {
-    const name = path.join(os.tmpdir(), `att-pipe-${process.pid}-${Date.now()}`)
-    const size = 30_000
-    plugin.cfg.timeout = 10_000
-    try {
-      for (let i = 0; i < 10; i++) {
-        const spawned = plugin.timedOutSpawn(
-          plugin,
-          connection,
-          '/bin/sh',
-          ['-c', `head -c ${size} /dev/zero`],
-          {},
-          fs.createWriteStream(name),
-          {},
-        )
-        // let the child exit while the event loop is busy, so its exit and stdout race
-        const until = Date.now() + 100
-        while (Date.now() < until);
-        await spawned
-        assert.equal(fs.statSync(name).size, size)
+  it(
+    'timedOutSpawn resolves after the piped file is fully written',
+    { skip: process.platform === 'win32' && 'needs /bin/sh' },
+    async () => {
+      const name = path.join(os.tmpdir(), `att-pipe-${process.pid}-${Date.now()}`)
+      const size = 30_000
+      plugin.cfg.timeout = 10_000
+      try {
+        for (let i = 0; i < 10; i++) {
+          const spawned = plugin.timedOutSpawn(
+            plugin,
+            connection,
+            '/bin/sh',
+            ['-c', `head -c ${size} /dev/zero`],
+            {},
+            fs.createWriteStream(name),
+            {},
+          )
+          // let the child exit while the event loop is busy, so its exit and stdout race
+          const until = Date.now() + 100
+          while (Date.now() < until);
+          await spawned
+          assert.equal(fs.statSync(name).size, size)
+        }
+      } finally {
+        fs.rmSync(name, { force: true })
       }
-    } finally {
-      fs.rmSync(name, { force: true })
-    }
-  })
+    },
+  )
 
   it('timedOutSpawn rejects when the command cannot be spawned', async () => {
     await assert.rejects(
