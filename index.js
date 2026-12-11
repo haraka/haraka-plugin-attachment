@@ -1,18 +1,18 @@
-'use strict'
+import { spawn } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 
-const fs = require('node:fs')
-const path = require('node:path')
-const { spawn } = require('node:child_process')
-const crypto = require('node:crypto')
+import tmp from 'tmp'
 
-let tmp
 let archives_disabled = false
 
-exports.re = {
-  ct: /^([^/]+\/[^;\r\n ]+)/, // content type
+/** @type {{ ct: RegExp, [name: string]: RegExp | RegExp[] }} */
+export const re = {
+  ct: /^([^/]+\/[^;\r\n ]+)/,
 }
 
-exports.register = function () {
+export function register() {
   this.load_tmp_module()
   this.load_attachment_ini()
 
@@ -24,17 +24,11 @@ exports.register = function () {
   this.register_hook('data_post', 'check_attachments')
 }
 
-exports.load_tmp_module = function () {
-  try {
-    tmp = require('tmp')
-    tmp.setGracefulCleanup()
-  } catch (ignore) {
-    archives_disabled = true
-    this.logwarn(`the 'tmp' module is required to extract filenames from archives`)
-  }
+export function load_tmp_module() {
+  tmp.setGracefulCleanup()
 }
 
-exports.load_attachment_ini = function () {
+export function load_attachment_ini() {
   this.cfg = this.config.get('attachment.ini', () => {
     this.load_attachment_ini()
   })
@@ -58,14 +52,14 @@ exports.load_attachment_ini = function () {
       ? this.cfg.main.archive_max_depth
       : 5
 
-  // Resource budgets for the recursive extraction.
   this.cfg.archive.max_total_bytes = parseInt(this.cfg.archive.max_total_bytes, 10) || 100 * 1024 * 1024
   this.cfg.archive.max_total_entries = parseInt(this.cfg.archive.max_total_entries, 10) || 1000
 
   this.load_disallowed_extns()
 }
 
-exports.find_bsdtar_path = async function () {
+/** @returns {Promise<string>} the directory holding bsdtar */
+export async function find_bsdtar_path() {
   const dirs = ['/bin', '/usr/bin', '/usr/local/bin']
   for (const dir of dirs) {
     try {
@@ -78,7 +72,7 @@ exports.find_bsdtar_path = async function () {
   throw new Error('bsdtar not found')
 }
 
-exports.hook_init_master = exports.hook_init_child = function (next) {
+export function hook_init_master(next) {
   this.find_bsdtar_path()
     .then((dir) => {
       this.logdebug(`found bsdtar in ${dir}`)
@@ -92,7 +86,9 @@ exports.hook_init_master = exports.hook_init_child = function (next) {
     })
 }
 
-exports.load_disallowed_extns = function () {
+export { hook_init_master as hook_init_child }
+
+export function load_disallowed_extns() {
   if (!this.cfg.main.disallowed_extensions) return
 
   const extnList = this.cfg.main.disallowed_extensions
@@ -106,7 +102,7 @@ exports.load_disallowed_extns = function () {
   this.re.bad_extn = new RegExp(`\\.(?:${extnList})$`, 'i')
 }
 
-exports.load_n_compile_re = function (name, file) {
+export function load_n_compile_re(name, file) {
   const valid_re = []
 
   const try_re = this.config.get(file, 'list', () => {
@@ -126,7 +122,11 @@ exports.load_n_compile_re = function (name, file) {
   this.re[name] = valid_re
 }
 
-exports.options_to_object = function (options) {
+/**
+ * @param {string} options extensions separated by spaces, commas or semicolons
+ * @returns {Record<string, true> | false}
+ */
+export function options_to_object(options) {
   if (!options) return false
 
   const res = {}
@@ -139,14 +139,23 @@ exports.options_to_object = function (options) {
   return false
 }
 
-exports.timedOutSpawn = async function (plugin, connection, cmd_path, args, env, pipe_stdout_ws, ctx) {
+/**
+ * @param {any} plugin
+ * @param {any} connection
+ * @param {string} cmd_path
+ * @param {string[]} args
+ * @param {import('node:child_process').SpawnOptions} env
+ * @param {NodeJS.WritableStream | null} pipe_stdout_ws
+ * @param {any} ctx
+ * @returns {Promise<string>} stdout, when it isn't piped
+ */
+export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pipe_stdout_ws, ctx) {
   connection.logdebug(plugin, `running "${cmd_path} ${args.join(' ')}"`)
 
   return new Promise(function (resolve, reject) {
     let output = ''
     const p = spawn(cmd_path, args, env)
 
-    // Start timer
     let timeout = false
     const timer = setTimeout(() => {
       timeout = ctx.timeouted = true
@@ -185,7 +194,8 @@ exports.timedOutSpawn = async function (plugin, connection, cmd_path, args, env,
   })
 }
 
-exports.createTmp = function () {
+/** @returns {Promise<{ name: string, fd: number }>} */
+export function createTmp() {
   return new Promise((resolve, reject) => {
     tmp.file((err, tmpfile, fd) => {
       if (err) return reject(err)
@@ -194,7 +204,15 @@ exports.createTmp = function () {
   })
 }
 
-exports.unpackArchive = async function (plugin, connection, in_file, file, ctx) {
+/**
+ * @param {any} plugin
+ * @param {any} connection
+ * @param {string} in_file
+ * @param {string} file
+ * @param {any} ctx
+ * @returns {Promise<{ name: string, fd: number }>} the tmp file holding the extracted file
+ */
+export async function unpackArchive(plugin, connection, in_file, file, ctx) {
   const t = await this.createTmp()
   ctx.tmpfiles.push([t.fd, t.name])
 
@@ -217,7 +235,14 @@ exports.unpackArchive = async function (plugin, connection, in_file, file, ctx) 
   return t
 }
 
-exports.listArchive = async function (plugin, connection, in_file, ctx) {
+/**
+ * @param {any} plugin
+ * @param {any} connection
+ * @param {string} in_file
+ * @param {any} ctx
+ * @returns {Promise<string[]>}
+ */
+export async function listArchive(plugin, connection, in_file, ctx) {
   try {
     const lines = await this.timedOutSpawn(
       plugin,
@@ -237,7 +262,7 @@ exports.listArchive = async function (plugin, connection, in_file, ctx) {
   }
 }
 
-exports.deleteTempFiles = function (plugin, connection, ctx) {
+export function deleteTempFiles(plugin, connection, ctx) {
   for (const [fd, name] of ctx.tmpfiles) {
     fs.close(fd, () => {
       connection.logdebug(plugin, `closed fd: ${fd}`)
@@ -248,7 +273,17 @@ exports.deleteTempFiles = function (plugin, connection, ctx) {
   }
 }
 
-exports.processFile = async function (plugin, connection, in_file, prefix, file, depth, ctx) {
+/**
+ * @param {any} plugin
+ * @param {any} connection
+ * @param {string} in_file
+ * @param {string} prefix
+ * @param {string} file
+ * @param {number} depth
+ * @param {any} ctx
+ * @returns {Promise<string[]>}
+ */
+export async function processFile(plugin, connection, in_file, prefix, file, depth, ctx) {
   let result = [(prefix ? `${prefix}/` : '') + file]
 
   connection.logdebug(plugin, `found file: ${prefix ? `${prefix}/` : ''}${file} depth=${depth}`)
@@ -287,7 +322,16 @@ exports.processFile = async function (plugin, connection, in_file, prefix, file,
   return result
 }
 
-exports.listFiles = async function (plugin, connection, in_file, prefix, depth, ctx) {
+/**
+ * @param {any} plugin
+ * @param {any} connection
+ * @param {string} in_file
+ * @param {string} prefix
+ * @param {number} depth
+ * @param {any} ctx
+ * @returns {Promise<string[]>}
+ */
+export async function listFiles(plugin, connection, in_file, prefix, depth, ctx) {
   const result = []
   depth = depth || 0
 
@@ -309,7 +353,6 @@ exports.listFiles = async function (plugin, connection, in_file, prefix, depth, 
 
   const fls = await this.listArchive(plugin, connection, in_file, ctx)
 
-  // Cap the cumulative entry count across all nested archives.
   ctx.totalEntries = (ctx.totalEntries || 0) + fls.length
   if (ctx.totalEntries > plugin.cfg.archive.max_total_entries) {
     ctx.entriesExceeded = true
@@ -331,7 +374,13 @@ exports.listFiles = async function (plugin, connection, in_file, prefix, depth, 
   return result
 }
 
-exports.unarchive_recursive = async function (connection, f, archive_file_name) {
+/**
+ * @param {any} connection
+ * @param {string} f path of the archive on disk
+ * @param {string} archive_file_name
+ * @returns {Promise<string[]>} the file names in the archive and its nested archives
+ */
+export async function unarchive_recursive(connection, f, archive_file_name) {
   if (archives_disabled) {
     connection.logdebug(this, 'archive support disabled')
     return []
@@ -380,7 +429,7 @@ exports.unarchive_recursive = async function (connection, f, archive_file_name) 
   return files
 }
 
-exports.compute_and_log_md5sum = function (connection, ctype, filename, stream) {
+export function compute_and_log_md5sum(connection, ctype, filename, stream) {
   const plugin = this
   const md5 = crypto.createHash('md5')
   let bytes = 0
@@ -416,7 +465,11 @@ exports.compute_and_log_md5sum = function (connection, ctype, filename, stream) 
   })
 }
 
-exports.file_extension = function (filename) {
+/**
+ * @param {string} filename
+ * @returns {string} the lower-cased extension, or ''
+ */
+export function file_extension(filename) {
   if (!filename) return ''
 
   const ext_match = filename.match(/\.([^. ]+)$/)
@@ -425,7 +478,12 @@ exports.file_extension = function (filename) {
   return ext_match[1].toLowerCase()
 }
 
-exports.content_type = function (connection, ctype) {
+/**
+ * @param {any} connection
+ * @param {string} ctype
+ * @returns {string}
+ */
+export function content_type(connection, ctype) {
   const plugin = this
 
   const ct_match = ctype.match(plugin.re.ct)
@@ -436,8 +494,11 @@ exports.content_type = function (connection, ctype) {
   return ct_match[1].toLowerCase()
 }
 
-exports.isArchive = function (file_ext) {
-  // check with and without the dot prefixed
+/**
+ * @param {string} file_ext with or without the leading dot
+ * @returns {boolean}
+ */
+export function isArchive(file_ext) {
   const exts = this.cfg?.archive?.exts ?? false
   if (!exts) return false
   if (exts[file_ext]) return true
@@ -445,7 +506,7 @@ exports.isArchive = function (file_ext) {
   return false
 }
 
-exports.start_attachment = function (connection, ctype, filename, body, stream) {
+export function start_attachment(connection, ctype, filename, body, stream) {
   const plugin = this
   const txn = connection?.transaction
 
@@ -467,7 +528,6 @@ exports.start_attachment = function (connection, ctype, filename, body, stream) 
   if (!filename) return
 
   connection.logdebug(plugin, `found attachment file: ${filename}`)
-  // See if filename extension matches archive extension list
   if (archives_disabled || !plugin.isArchive(file_ext)) return
 
   connection.logdebug(plugin, `found ${file_ext} on archive list`)
@@ -560,7 +620,7 @@ exports.start_attachment = function (connection, ctype, filename, body, stream) 
   })
 }
 
-exports.hook_data = function (next, connection) {
+export function hook_data(next, connection) {
   if (!connection?.transaction) return next()
   const txn = connection?.transaction
 
@@ -576,7 +636,11 @@ exports.hook_data = function (next, connection) {
   next()
 }
 
-exports.disallowed_extensions = function (txn) {
+/**
+ * @param {any} txn
+ * @returns {string | false} the first disallowed extension found
+ */
+export function disallowed_extensions(txn) {
   if (!this.re.bad_extn) return false
 
   let bad = false
@@ -593,9 +657,12 @@ exports.disallowed_extensions = function (txn) {
   return bad
 }
 
-// Walk every node in a MIME tree and push each part's Content-Type
-// (as captured by `re.ct`) into `out`.
-exports.collect_ctypes = function (connection, body, out) {
+/**
+ * @param {any} connection
+ * @param {any} body a MIME part; its children are walked too
+ * @param {string[]} out receives each part's Content-Type
+ */
+export function collect_ctypes(connection, body, out) {
   if (!body) return
   const ct = body.header && this.re.ct.exec(body.header.get('content-type'))
   if (ct) {
@@ -607,11 +674,10 @@ exports.collect_ctypes = function (connection, body, out) {
   }
 }
 
-exports.check_attachments = function (next, connection) {
+export function check_attachments(next, connection) {
   const txn = connection?.transaction
   if (!txn) return next()
 
-  // Check for any stored errors from the attachment hooks
   if (txn.notes.attachment_result) {
     const result = txn.notes.attachment_result
     return next(result[0], result[1])
@@ -619,7 +685,6 @@ exports.check_attachments = function (next, connection) {
 
   const ctypes = txn.notes.attachment_ctypes
 
-  // Walk the full MIME tree (body + all nested children).
   this.collect_ctypes(connection, txn.body, ctypes)
 
   const bad_extn = this.disallowed_extensions(txn)
@@ -650,7 +715,12 @@ exports.check_attachments = function (next, connection) {
   next()
 }
 
-exports.check_items_against_regexps = function (items, regexps) {
+/**
+ * @param {string[]} items
+ * @param {RegExp[]} regexps
+ * @returns {[string, RegExp] | false} the first match
+ */
+export function check_items_against_regexps(items, regexps) {
   if (!Array.isArray(regexps) || !Array.isArray(items)) return false
   if (!regexps?.length || !items?.length) return false
 
@@ -662,7 +732,7 @@ exports.check_items_against_regexps = function (items, regexps) {
   return false
 }
 
-exports.wait_for_attachment_hooks = (next, connection) => {
+export function wait_for_attachment_hooks(next, connection) {
   if (connection?.transaction?.notes?.attachment_count > 0) {
     connection.transaction.notes.attachment_next = next
   } else {
