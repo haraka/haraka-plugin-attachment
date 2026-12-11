@@ -2,10 +2,9 @@ import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { finished } from 'node:stream'
 
 import tmp from 'tmp'
-
-let archives_disabled = false
 
 /** @type {{ ct: RegExp, [name: string]: RegExp | RegExp[] }} */
 export const re = {
@@ -29,9 +28,13 @@ export function load_tmp_module() {
 }
 
 export function load_attachment_ini() {
-  this.cfg = this.config.get('attachment.ini', () => {
-    this.load_attachment_ini()
-  })
+  this.cfg = this.config.get(
+    'attachment.ini',
+    { booleans: ['-archive.allow_encrypted', '-main.allow_encrypted_archives'] },
+    () => {
+      this.load_attachment_ini()
+    },
+  )
 
   this.cfg.timeout = (this.cfg.main.timeout || 30) * 1000
 
@@ -77,10 +80,11 @@ export function hook_init_master(next) {
     .then((dir) => {
       this.logdebug(`found bsdtar in ${dir}`)
       this.bsdtar_path = `${dir}/bsdtar`
+      this.archives_disabled = false
       next()
     })
     .catch(() => {
-      archives_disabled = true
+      this.archives_disabled = true
       this.logwarn(`This plugin requires the 'bsdtar' binary to extract filenames from archive files`)
       next()
     })
@@ -89,7 +93,10 @@ export function hook_init_master(next) {
 export { hook_init_master as hook_init_child }
 
 export function load_disallowed_extns() {
-  if (!this.cfg.main.disallowed_extensions) return
+  if (!this.cfg.main.disallowed_extensions) {
+    if (this.re) delete this.re.bad_extn
+    return
+  }
 
   const extnList = this.cfg.main.disallowed_extensions
     .replace(/\s+/g, ' ')
@@ -177,7 +184,13 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       connection.logdebug(plugin, `"${cmd_path} ${args.join(' ')}": ${data}`)
     })
 
-    p.on('exit', (code, signal) => {
+    p.on('error', (err) => {
+      clearTimeout(timer)
+      reject(`"${cmd_path} ${args.join(' ')}" failed: ${err.message}`)
+    })
+
+    // 'exit' can fire before stdout is drained and before the piped file is written
+    p.on('close', (code, signal) => {
       if (timeout) return
       clearTimeout(timer)
 
@@ -189,7 +202,11 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
         return reject(`"${cmd_path} ${args.join(' ')}" terminated by signal: ${signal}`)
       }
 
-      resolve(output)
+      if (pipe_stdout_ws) {
+        finished(pipe_stdout_ws, () => resolve(output))
+      } else {
+        resolve(output)
+      }
     })
   })
 }
@@ -381,7 +398,7 @@ export async function listFiles(plugin, connection, in_file, prefix, depth, ctx)
  * @returns {Promise<string[]>} the file names in the archive and its nested archives
  */
 export async function unarchive_recursive(connection, f, archive_file_name) {
-  if (archives_disabled) {
+  if (this.archives_disabled) {
     connection.logdebug(this, 'archive support disabled')
     return []
   }
@@ -397,12 +414,17 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     totalEntries: 0,
   }
 
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     ctx.timeouted = true
   }, this.cfg.timeout)
 
-  const files = await this.listFiles(this, connection, f, archive_file_name, 0, ctx)
-  this.deleteTempFiles(this, connection, ctx)
+  let files
+  try {
+    files = await this.listFiles(this, connection, f, archive_file_name, 0, ctx)
+  } finally {
+    clearTimeout(timer)
+    this.deleteTempFiles(this, connection, ctx)
+  }
 
   if (ctx.timeouted) {
     const err = new Error('archive extraction timeouted')
@@ -528,7 +550,7 @@ export function start_attachment(connection, ctype, filename, body, stream) {
   if (!filename) return
 
   connection.logdebug(plugin, `found attachment file: ${filename}`)
-  if (archives_disabled || !plugin.isArchive(file_ext)) return
+  if (plugin.archives_disabled || !plugin.isArchive(file_ext)) return
 
   connection.logdebug(plugin, `found ${file_ext} on archive list`)
   txn.notes.attachment_count++
@@ -550,7 +572,6 @@ export function start_attachment(connection, ctype, filename, body, stream) {
       txn.notes.attachment_result = [DENYSOFT, err.message]
       connection.logerror(plugin, `Error writing tempfile: ${err.message}`)
       txn.notes.attachment_count--
-      cleanup()
       stream.resume()
       return next()
     }
@@ -560,15 +581,20 @@ export function start_attachment(connection, ctype, filename, body, stream) {
     stream.pipe(ws)
     stream.resume()
 
+    let ws_error
     ws.on('error', (error) => {
-      txn.notes.attachment_count--
-      txn.notes.attachment_result = [DENYSOFT, error.message]
-      connection.logerror(plugin, `stream error: ${error.message}`)
-      cleanup()
-      next()
+      ws_error = error
     })
 
+    // a WriteStream emits 'close' after 'error' too
     ws.on('close', () => {
+      if (ws_error) {
+        txn.notes.attachment_count--
+        txn.notes.attachment_result = [DENYSOFT, ws_error.message]
+        connection.logerror(plugin, `stream error: ${ws_error.message}`)
+        cleanup()
+        return next()
+      }
       connection.logdebug(plugin, 'end of stream reached')
       connection.pause()
       plugin
@@ -599,8 +625,8 @@ export function start_attachment(connection, ctype, filename, body, stream) {
               DENY,
               'Message contains an archive whose entry count exceeds the limit',
             ]
-          } else if (/Encrypted file is unsupported/i.test(error.message)) {
-            if (!plugin.cfg.main.allow_encrypted_archives) {
+          } else if (error.message === 'archive encrypted') {
+            if (!plugin.cfg.archive.allow_encrypted && !plugin.cfg.main.allow_encrypted_archives) {
               txn.notes.attachment_result = [DENY, 'Message contains encrypted archive']
             }
           } else if (/Mac metadata is too large/i.test(error.message)) {

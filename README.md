@@ -34,6 +34,11 @@ At INFO level logging this plugin will output the filename and type of each atta
 
     [archive]
 
+  * allow_encrypted=false
+
+    When true, an encrypted archive nested in another archive does not
+    cause the message to be rejected.
+
   * max_depth=5
 
     Maximum number of archive levels unpacked, counting the outermost
