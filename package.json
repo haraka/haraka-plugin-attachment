@@ -3,45 +3,49 @@
   "name": "haraka-plugin-attachment",
   "license": "MIT",
   "description": "A message attachment scanning plugin for Haraka",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "homepage": "https://github.com/haraka/haraka-plugin-attachment",
   "repository": {
     "type": "git",
     "url": "git@github.com:haraka/haraka-plugin-attachment.git"
   },
-  "main": "index.js",
+  "main": "./index.js",
   "files": [
     "CHANGELOG.md",
-    "config"
+    "config",
+    "index.js",
+    "types"
   ],
   "engines": {
-    "node": ">= 16"
+    "node": ">=24"
   },
   "scripts": {
     "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
     "format": "npm run prettier:fix && npm run lint:fix",
-    "lint": "npx eslint *.js test",
-    "lint:fix": "npx eslint *.js test --fix",
+    "lint": "eslint *.js test",
+    "lint:fix": "eslint *.js test --fix",
     "prettier": "npx prettier . --check",
     "prettier:fix": "npx prettier . --write --log-level=warn",
     "qlty": "qlty smells --all",
-    "test": "node --test --test-force-exit test/*.js",
-    "test:coverage": "node --test --test-force-exit --experimental-test-coverage --test-coverage-exclude=package.json --test-coverage-exclude=test/*.js test/*.js",
-    "test:coverage:html": "npx c8 --reporter=html npm test",
-    "test:coverage:lcov": "npx c8 --reporter=lcov npm test",
+    "test": "npm run test:types && node --test --test-force-exit test/*.js",
+    "test:coverage": "node --test --test-force-exit --experimental-test-coverage --test-coverage-include=\"index.js\" test/*.js",
+    "test:coverage:lcov": "mkdir -p coverage && node --test --test-force-exit --experimental-test-coverage --test-coverage-include=\"index.js\" --test-reporter=lcov --test-reporter-destination=coverage/lcov.info test/*.js",
+    "test:types": "npm run types && tsc -p test/types",
+    "types": "tsc -p tsconfig.json",
+    "prepack": "npm run types",
     "versions": "npx npm-dep-mgr check",
     "versions:fix": "npx npm-dep-mgr update"
   },
   "dependencies": {
-    "tmp": "^0.2.7",
-    "haraka-constants": "^1.0.8",
-    "haraka-utils": "^2.1.0"
+    "tmp": "^0.2.7"
   },
   "optionalDependencies": {},
   "devDependencies": {
-    "@haraka/eslint-config": "^3.0.0",
-    "haraka-config": "^1.6.2",
-    "haraka-test-fixtures": "^1.7.0"
+    "@haraka/constants": "^2.0.0",
+    "@haraka/eslint-config": "^3.0.1",
+    "@haraka/test-fixtures": "^2.0.1",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
   },
   "bugs": {
     "url": "https://github.com/haraka/haraka-plugin-attachment/issues"
@@ -50,5 +54,17 @@
     "printWidth": 110,
     "semi": false,
     "singleQuote": true
+  },
+  "type": "module",
+  "types": "./types/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "default": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

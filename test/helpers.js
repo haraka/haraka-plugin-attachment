@@ -1,12 +1,10 @@
-'use strict'
+import assert from 'node:assert'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, it, beforeEach } from 'node:test'
 
-const assert = require('node:assert')
-const fs = require('fs')
-const os = require('os')
-const path = require('path')
-const { describe, it, beforeEach } = require('node:test')
-
-const { makeConnection, makePlugin } = require('haraka-test-fixtures')
+import { makeConnection, makePlugin } from '@haraka/test-fixtures'
 
 describe('internal helper functions', () => {
   let plugin, connection

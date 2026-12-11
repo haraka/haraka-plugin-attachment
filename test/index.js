@@ -1,11 +1,11 @@
-'use strict'
+import assert from 'node:assert'
+import fs from 'node:fs'
+import path from 'node:path'
+import { PassThrough } from 'node:stream'
+import { describe, it, beforeEach } from 'node:test'
 
-const assert = require('node:assert')
-const fs = require('fs')
-const path = require('path')
-const { describe, it, beforeEach } = require('node:test')
-
-const { makePlugin, makeConnection } = require('haraka-test-fixtures')
+import * as constants from '@haraka/constants'
+import { makePlugin, makeConnection } from '@haraka/test-fixtures'
 
 const attach = makePlugin('index')
 
@@ -25,7 +25,7 @@ const _set_up = (t, done) => {
     console.log(message)
   }
 
-  directory = path.resolve(__dirname, 'fixtures')
+  directory = path.resolve(import.meta.dirname, 'fixtures')
 
   // finds bsdtar
   plugin.register()
@@ -283,7 +283,7 @@ describe('start_attachment', () => {
     await new Promise((resolve) => {
       plugin.hook_data(function () {
         // console.log(pi)
-        const msgPath = path.join(__dirname, 'fixtures', 'haraka-icon-attach.eml')
+        const msgPath = path.join(import.meta.dirname, 'fixtures', 'haraka-icon-attach.eml')
         // console.log(`msgPath: ${msgPath}`)
         const specimen = fs.readFileSync(msgPath, 'utf8')
 
@@ -332,7 +332,6 @@ describe('wait_for_attachment_hooks and start_attachment (md5 only)', () => {
     txn.notes.attachments = []
     txn.notes.attachment_ctypes = []
 
-    const { PassThrough } = require('stream')
     const stream = new PassThrough()
 
     // call start_attachment with no filename -> should only compute md5
@@ -359,8 +358,6 @@ describe('wait_for_attachment_hooks and start_attachment (md5 only)', () => {
 })
 
 describe('check_attachments', () => {
-  const constants = require('haraka-constants')
-
   const mkPlugin = (re = {}) => {
     const p = makePlugin('attachment', { register: false })
     p.cfg = { main: {} }
@@ -542,7 +539,7 @@ describe('start_attachment archive extraction', () => {
     txn.notes.attachment_next = () => {
       try {
         assert.ok(Array.isArray(txn.notes.attachment_result))
-        assert.equal(txn.notes.attachment_result[0], require('haraka-constants').DENY)
+        assert.equal(txn.notes.attachment_result[0], constants.DENY)
         done()
       } catch (e) {
         done(e)
