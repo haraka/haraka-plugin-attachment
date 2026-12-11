@@ -66,6 +66,58 @@ describe('internal helper functions', () => {
     }
   })
 
+  it('timedOutSpawn resolves after the piped file is fully written', async () => {
+    const name = path.join(os.tmpdir(), `att-pipe-${process.pid}-${Date.now()}`)
+    const size = 30_000
+    plugin.cfg.timeout = 10_000
+    try {
+      for (let i = 0; i < 10; i++) {
+        const spawned = plugin.timedOutSpawn(
+          plugin,
+          connection,
+          '/bin/sh',
+          ['-c', `head -c ${size} /dev/zero`],
+          {},
+          fs.createWriteStream(name),
+          {},
+        )
+        // let the child exit while the event loop is busy, so its exit and stdout race
+        const until = Date.now() + 100
+        while (Date.now() < until);
+        await spawned
+        assert.equal(fs.statSync(name).size, size)
+      }
+    } finally {
+      fs.rmSync(name, { force: true })
+    }
+  })
+
+  it('timedOutSpawn rejects when the command cannot be spawned', async () => {
+    await assert.rejects(
+      plugin.timedOutSpawn(plugin, connection, '/nonexistent/bsdtar', ['-tf', 'x'], {}, null, {}),
+      /failed: .*ENOENT/,
+    )
+  })
+
+  it('unarchive_recursive clears its timer', async () => {
+    plugin.cfg.timeout = 60_000
+    plugin.listFiles = async () => ['a.txt']
+    const timers = () => process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length
+    const before = timers()
+    assert.deepEqual(await plugin.unarchive_recursive(connection, '/dev/null', 'a.zip'), ['a.txt'])
+    assert.equal(timers(), before)
+  })
+
+  it('unarchive_recursive deletes tmp files when listFiles throws', async () => {
+    plugin.listFiles = async () => {
+      throw new Error('EMFILE')
+    }
+    let deleted = false
+    plugin.deleteTempFiles = () => (deleted = true)
+    await assert.rejects(plugin.unarchive_recursive(connection, '/dev/null', 'a.zip'), /EMFILE/)
+    assert.ok(deleted)
+  })
+
   it('deleteTempFiles closes and removes temp files', (t, done) => {
     const name = path.join(os.tmpdir(), `att-test-${Date.now()}`)
     const fd = fs.openSync(name, 'w')

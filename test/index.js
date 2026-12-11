@@ -1,11 +1,13 @@
 import assert from 'node:assert'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { describe, it, beforeEach } from 'node:test'
 
 import * as constants from '@haraka/constants'
 import { makePlugin, makeConnection } from '@haraka/test-fixtures'
+import tmp from 'tmp'
 
 const attach = makePlugin('index')
 
@@ -572,5 +574,116 @@ describe('config & init branches', () => {
     assert.equal(p.cfg.archive.exts.zip, true)
     assert.equal(p.cfg.archive.exts.rar, true)
     assert.equal(p.cfg.archive.max_depth, 9)
+  })
+})
+
+describe('start_attachment error paths', () => {
+  const setup = () => {
+    const p = makePlugin('attachment', { register: false })
+    p.cfg = { main: {}, archive: { exts: { zip: true } } }
+    p.compute_and_log_md5sum = () => {}
+    const c = makeConnection({ withTxn: true })
+    const notes = c.transaction.notes
+    notes.attachment_count = 0
+    notes.attachment_files = []
+    notes.attachment_archive_files = []
+    c.pause = () => {}
+    c.resume = () => {}
+    return { p, c, notes }
+  }
+
+  it('tmp file creation failure DENYSOFTs without throwing', (t, done) => {
+    const { p, c, notes } = setup()
+    t.mock.method(tmp, 'file', (cb) => cb(new Error('ENOSPC')))
+    notes.attachment_next = () => {
+      assert.deepEqual(notes.attachment_result, [constants.DENYSOFT, 'ENOSPC'])
+      assert.equal(notes.attachment_count, 0)
+      done()
+    }
+    p.start_attachment(c, 'application/zip', 'a.zip', null, new PassThrough())
+  })
+
+  it('a write stream error calls next once', (t, done) => {
+    const { p, c, notes } = setup()
+    t.mock.method(fs, 'createWriteStream', () => {
+      return new Writable({ write: (chunk, enc, cb) => cb(new Error('EIO')) })
+    })
+    p.unarchive_recursive = async () => assert.fail('unarchive_recursive should not run')
+    let calls = 0
+    notes.attachment_next = () => calls++
+    const stream = new PassThrough()
+    p.start_attachment(c, 'application/zip', 'a.zip', null, stream)
+    stream.end('data')
+    setTimeout(() => {
+      assert.equal(calls, 1)
+      assert.equal(notes.attachment_count, 0)
+      assert.deepEqual(notes.attachment_result, [constants.DENYSOFT, 'EIO'])
+      done()
+    }, 50)
+  })
+
+  for (const [allow, expected] of [
+    [false, [constants.DENY, 'Message contains encrypted archive']],
+    [true, undefined],
+  ]) {
+    it(`encrypted archive with allow_encrypted=${allow}`, (t, done) => {
+      const { p, c, notes } = setup()
+      p.cfg.archive.allow_encrypted = allow
+      p.unarchive_recursive = async () => {
+        throw new Error('archive encrypted')
+      }
+      notes.attachment_next = () => {
+        assert.deepEqual(notes.attachment_result, expected)
+        done()
+      }
+      const stream = new PassThrough()
+      p.start_attachment(c, 'application/zip', 'a.zip', null, stream)
+      stream.end('data')
+    })
+  }
+})
+
+describe('config regressions', () => {
+  it('archive.allow_encrypted is a boolean', () => {
+    const p = makePlugin('attachment', { register: false })
+    p.load_attachment_ini()
+    assert.strictEqual(p.cfg.archive.allow_encrypted, false)
+  })
+
+  it('loads an attachment.ini without an [archive] section', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'att-cfg-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    fs.mkdirSync(path.join(dir, 'config'))
+    fs.writeFileSync(path.join(dir, 'config', 'attachment.ini'), 'archive_extensions=zip\n')
+    const p = makePlugin('attachment', { register: false })
+    p.config = p.config.module_config(dir)
+    p.load_attachment_ini()
+    assert.deepEqual(p.cfg.archive.exts, { zip: true })
+  })
+
+  it('removing disallowed_extensions clears the regex', () => {
+    const p = makePlugin('attachment', { register: false })
+    p.re = {}
+    p.cfg = { main: { disallowed_extensions: 'exe' } }
+    p.load_disallowed_extns()
+    assert.ok(p.re.bad_extn)
+    p.cfg = { main: {} }
+    p.load_disallowed_extns()
+    assert.equal(p.re.bad_extn, undefined)
+  })
+
+  it('archives_disabled is per instance and reset when bsdtar is found', async () => {
+    const p = makePlugin('attachment', { register: false })
+    const other = makePlugin('attachment', { register: false })
+    p.find_bsdtar_path = async () => {
+      throw new Error('nope')
+    }
+    await new Promise((res) => p.hook_init_master(res))
+    assert.equal(p.archives_disabled, true)
+    assert.notEqual(other.archives_disabled, true)
+
+    p.find_bsdtar_path = async () => '/usr/bin'
+    await new Promise((res) => p.hook_init_master(res))
+    assert.equal(p.archives_disabled, false)
   })
 })

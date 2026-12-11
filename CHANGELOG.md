@@ -4,6 +4,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.1] - 2026-12-11
+
+- fix: deny encrypted nested archives
+- fix: honor [archive] allow_encrypted
+- fix: load config lacking an [archive] section
+- fix: wait for bsdtar output before reading it
+- fix: spawn errors no longer crash the process
+- fix: clear the unarchive timeout timer
+- fix: tmp file error no longer throws
+- fix: a write stream error calls next once
+- fix: per-instance archives_disabled
+- fix: clear disallowed_extensions on reload
+- chore: drop --test-force-exit
+- doc(README): document allow_encrypted
+
 ### [2.0.0] - 2026-12-11
 
 - change: convert to ESM, require Node 24+
@@ -103,3 +118,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [1.2.0]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v1.2.0
 [1.2.1]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v1.2.1
 [2.0.0]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.0
+[2.0.1]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.1
