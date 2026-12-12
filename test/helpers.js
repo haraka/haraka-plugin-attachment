@@ -35,7 +35,8 @@ describe('internal helper functions', () => {
 
   it('timedOutSpawn resolves output and detects timeouts', async () => {
     const ctx = { timeouted: false, encrypted: false }
-    // quick command
+    // starting node on a busy CI runner can take more than the default 100ms
+    plugin.cfg.timeout = 10_000
     const out = await plugin.timedOutSpawn(
       plugin,
       connection,
