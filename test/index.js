@@ -359,6 +359,26 @@ describe('wait_for_attachment_hooks and start_attachment (md5 only)', () => {
   })
 })
 
+describe('compute_and_log_md5sum', () => {
+  it('logs each attachment once, readably', async () => {
+    const plugin = makePlugin('attachment', { register: false })
+    const connection = makeConnection({ withTxn: true })
+    connection.transaction.notes.attachments = []
+    connection.transaction.notes.attachment_ctypes = []
+    const logged = []
+    connection.loginfo = (p, msg) => logged.push(String(msg))
+
+    const stream = new PassThrough()
+    plugin.compute_and_log_md5sum(connection, 'application/pdf', 'test.pdf', stream)
+    stream.end('hello world')
+    await new Promise((resolve) => stream.once('end', () => setImmediate(resolve)))
+
+    assert.deepEqual(logged, [
+      'file="test.pdf" ctype="application/pdf" md5=5eb63bbbe01eeed093cb22bb8f5acdc3 bytes=11',
+    ])
+  })
+})
+
 describe('check_attachments', () => {
   const mkPlugin = (re = {}) => {
     const p = makePlugin('attachment', { register: false })

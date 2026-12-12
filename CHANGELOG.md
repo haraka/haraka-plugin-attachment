@@ -4,6 +4,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.2] - 2026-12-12
+
+- fix: log each attachment once
+
 ### [2.0.1] - 2026-12-11
 
 - fix: deny encrypted nested archives
@@ -119,3 +123,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [1.2.1]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v1.2.1
 [2.0.0]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.0
 [2.0.1]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.1
+[2.0.2]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.2
