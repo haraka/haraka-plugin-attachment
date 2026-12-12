@@ -339,12 +339,11 @@ describe('wait_for_attachment_hooks and start_attachment (md5 only)', () => {
     // call start_attachment with no filename -> should only compute md5
     plugin.start_attachment(connection, 'application/octet-stream', null, null, stream)
 
-    // write some data and end
     stream.write('hello world')
     stream.end()
 
-    // wait for async md5 handler to run
-    setTimeout(() => {
+    // registered after the plugin's 'end' listener, so it runs after it
+    stream.once('end', () => {
       try {
         if (!txn.notes.attachments || txn.notes.attachments.length === 0) {
           return done(new Error('no attachment recorded'))
@@ -355,7 +354,7 @@ describe('wait_for_attachment_hooks and start_attachment (md5 only)', () => {
       } catch (e) {
         done(e)
       }
-    }, 20)
+    })
   })
 })
 
@@ -630,16 +629,19 @@ describe('start_attachment error paths', () => {
     })
     p.unarchive_recursive = async () => assert.fail('unarchive_recursive should not run')
     let calls = 0
-    notes.attachment_next = () => calls++
+    notes.attachment_next = () => {
+      // temp file creation is slow on Windows: time a second call from the first
+      if (++calls > 1) return
+      setTimeout(() => {
+        assert.equal(calls, 1)
+        assert.equal(notes.attachment_count, 0)
+        assert.deepEqual(notes.attachment_result, [constants.DENYSOFT, 'EIO'])
+        done()
+      }, 50)
+    }
     const stream = new PassThrough()
     p.start_attachment(c, 'application/zip', 'a.zip', null, stream)
     stream.end('data')
-    setTimeout(() => {
-      assert.equal(calls, 1)
-      assert.equal(notes.attachment_count, 0)
-      assert.deepEqual(notes.attachment_result, [constants.DENYSOFT, 'EIO'])
-      done()
-    }, 50)
   })
 
   for (const [allow, expected] of [

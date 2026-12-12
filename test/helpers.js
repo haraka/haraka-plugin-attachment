@@ -129,13 +129,13 @@ describe('internal helper functions', () => {
     fs.writeSync(fd, 'x')
 
     const ctx = { tmpfiles: [[fd, name]] }
-
-    plugin.deleteTempFiles(plugin, connection, ctx)
-
-    setTimeout(() => {
+    connection.logdebug = (p, msg) => {
+      if (!String(msg).startsWith('deleted tempfile')) return
       assert.equal(false, fs.existsSync(name))
       done()
-    }, 50)
+    }
+
+    plugin.deleteTempFiles(plugin, connection, ctx)
   })
 
   it('listFiles honors max depth and sets depthExceeded', async () => {
