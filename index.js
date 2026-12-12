@@ -481,7 +481,6 @@ export function compute_and_log_md5sum(connection, ctype, filename, stream) {
         md5: digest,
         bytes,
       },
-      emit: true,
     })
     connection.loginfo(plugin, `file="${filename}" ctype="${ctype}" md5=${digest} bytes=${bytes}`)
   })
