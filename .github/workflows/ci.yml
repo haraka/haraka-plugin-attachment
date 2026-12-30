@@ -28,25 +28,16 @@ jobs:
   coverage:
     uses: haraka/.github/.github/workflows/coverage.yml@master
     secrets: inherit
+    with:
+      apt: libarchive-tools # bsdtar
 
   ubuntu:
     uses: haraka/.github/.github/workflows/ubuntu.yml@master
+    with:
+      apt: libarchive-tools # bsdtar
 
   windows:
     uses: haraka/.github/.github/workflows/windows.yml@master
 
   macos:
     uses: haraka/.github/.github/workflows/macos.yml@master
-
-  # the shared workflows' Linux runners lack bsdtar, without which the archive tests don't run
-  ubuntu-bsdtar:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: sudo apt-get update && sudo apt-get install -y libarchive-tools
-      - run: test -x /usr/bin/bsdtar && bsdtar --version
-      - run: npm ci || npm install
-      - run: npm test
