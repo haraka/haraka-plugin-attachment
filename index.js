@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { finished } from 'node:stream'
+import { addAbortSignal } from 'node:stream'
+import { finished } from 'node:stream/promises'
 
 import tmp from 'tmp'
 
@@ -54,6 +55,8 @@ export function load_attachment_ini() {
     : this.cfg.main.archive_max_depth // old
       ? this.cfg.main.archive_max_depth
       : 5
+
+  this.cfg.archive.allow_encrypted ||= this.cfg.main.allow_encrypted_archives // old
 
   this.cfg.archive.max_total_bytes = parseInt(this.cfg.archive.max_total_bytes, 10) || 100 * 1024 * 1024
   this.cfg.archive.max_total_entries = parseInt(this.cfg.archive.max_total_entries, 10) || 1000
@@ -156,8 +159,7 @@ function add_to_total(ctx, name, amount) {
   return (ctx.totals[name] = (ctx.totals[name] ?? 0) + amount)
 }
 
-const is_stopped = (ctx) =>
-  Boolean(ctx.timeouted || ctx.bytesExceeded || ctx.entriesExceeded || ctx.writeError)
+const is_stopped = (ctx) => Boolean(ctx.timeouted || ctx.bytesExceeded || ctx.entriesExceeded || ctx.error)
 
 /**
  * Runs a task once fewer than `max` others of the same message are running.
@@ -208,6 +210,20 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       reject(`command "${cmd_path} ${args}" timed out`)
     }, plugin.cfg.timeout)
 
+    pipe_stdout_ws?.on('error', (err) => {
+      ctx.error ??= err
+      p.kill()
+    })
+
+    p.on('error', (err) => {
+      ctx.error ??= err
+      clearTimeout(timer)
+      pipe_stdout_ws?.destroy()
+      reject(`"${cmd_path} ${args.join(' ')}" failed: ${err.message}`)
+    })
+
+    if (!p.stdout) return // out of file descriptors: only 'error' follows
+
     const { max_total_bytes, max_total_entries } = plugin.cfg.archive
     if (pipe_stdout_ws) {
       p.stdout.on('data', (data) => {
@@ -215,10 +231,6 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
           ctx.bytesExceeded = true
           p.kill()
         }
-      })
-      pipe_stdout_ws.on('error', (err) => {
-        ctx.writeError ??= err
-        p.kill()
       })
       p.stdout.pipe(pipe_stdout_ws)
     } else {
@@ -239,11 +251,6 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       connection.logdebug(plugin, `"${cmd_path} ${args.join(' ')}": ${data}`)
     })
 
-    p.on('error', (err) => {
-      clearTimeout(timer)
-      reject(`"${cmd_path} ${args.join(' ')}" failed: ${err.message}`)
-    })
-
     // 'exit' can fire before stdout is drained and before the piped file is written
     p.on('close', (code, signal) => {
       if (timeout) return
@@ -258,7 +265,10 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       }
 
       if (pipe_stdout_ws) {
-        finished(pipe_stdout_ws, () => resolve(output))
+        // a failed write is in ctx.error
+        finished(pipe_stdout_ws)
+          .catch(() => {})
+          .then(() => resolve(output))
       } else {
         resolve(output)
       }
@@ -373,7 +383,7 @@ export async function processFile(plugin, connection, in_file, prefix, file, dep
     )
   } catch (err) {
     // rejecting would delete the tmp files while others are still being extracted
-    ctx.writeError ??= err
+    ctx.error ??= err
   }
   if (is_stopped(ctx)) return result
 
@@ -442,7 +452,32 @@ export async function listFiles(plugin, connection, in_file, prefix, depth, ctx)
   return result
 }
 
+// Those with a refusal come first: a temporary failure must not hide one
+const extraction_failures = [
+  {
+    flag: 'bytesExceeded',
+    message: 'archive total bytes exceeded',
+    refusal: 'Message contains an archive whose decompressed size exceeds the limit',
+  },
+  {
+    flag: 'entriesExceeded',
+    message: 'archive total entries exceeded',
+    refusal: 'Message contains an archive whose entry count exceeds the limit',
+  },
+  {
+    flag: 'depthExceeded',
+    message: 'maximum archive depth exceeded',
+    refusal: 'Message contains nested archives exceeding the maximum depth',
+  },
+  { flag: 'encrypted', message: 'archive encrypted', refusal: 'Message contains encrypted archive' },
+  { flag: 'timeouted', message: 'archive extraction timeouted' },
+  { flag: 'error', message: 'archive extraction failed' },
+]
+
 /**
+ * Rejects with an Error that has the `files` found so far, and a `refusal` for
+ * the client when the message must be denied.
+ *
  * @param {any} connection
  * @param {string} f path of the archive on disk
  * @param {string} archive_file_name
@@ -461,7 +496,7 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     depthExceeded: false,
     bytesExceeded: false,
     entriesExceeded: false,
-    writeError: undefined,
+    error: undefined,
     // shared by every archive of the message
     totals: connection.transaction ? (connection.transaction.notes.attachment_totals ??= {}) : {},
   }
@@ -478,37 +513,18 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     this.deleteTempFiles(this, connection, ctx)
   }
 
-  if (ctx.timeouted) {
-    const err = new Error('archive extraction timeouted')
-    err.files = files
-    throw err
-  } else if (ctx.bytesExceeded) {
-    const err = new Error('archive total bytes exceeded')
-    err.files = files
-    throw err
-  } else if (ctx.entriesExceeded) {
-    const err = new Error('archive total entries exceeded')
-    err.files = files
-    throw err
-  } else if (ctx.writeError) {
-    const err = new Error(`archive extraction failed: ${ctx.writeError.message}`)
-    err.files = files
-    throw err
-  } else if (ctx.depthExceeded) {
-    const err = new Error('maximum archive depth exceeded')
-    err.files = files
-    throw err
-  } else if (ctx.encrypted) {
-    const err = new Error('archive encrypted')
-    err.files = files
-    throw err
-  }
+  if (this.cfg.archive.allow_encrypted) ctx.encrypted = false
 
-  return files
+  const failure = extraction_failures.find(({ flag }) => ctx[flag])
+  if (!failure) return files
+
+  const detail = ctx.error && failure.flag === 'error' ? `: ${ctx.error.message}` : ''
+  throw Object.assign(new Error(failure.message + detail), { refusal: failure.refusal, files })
 }
 
 export function compute_and_log_md5sum(connection, ctype, filename, stream) {
   const plugin = this
+  const txn = connection.transaction // unset by a disconnect, after which the stream can still end
   const md5 = crypto.createHash('md5')
   let bytes = 0
 
@@ -521,16 +537,16 @@ export function compute_and_log_md5sum(connection, ctype, filename, stream) {
     stream.pause()
 
     const digest = md5.digest('hex') || ''
-    const ct = plugin.content_type(connection, ctype)
+    const ct = plugin.content_type(connection, ctype, txn)
 
-    connection.transaction.notes.attachments.push({
+    txn.notes.attachments.push({
       ctype: ct,
       filename,
       extension: plugin.file_extension(filename),
       md5: digest,
     })
 
-    connection.transaction.results.push(plugin, {
+    txn.results.push(plugin, {
       attach: {
         file: filename,
         ctype: ct,
@@ -558,16 +574,17 @@ export function file_extension(filename) {
 /**
  * @param {any} connection
  * @param {string} ctype
+ * @param {any} [txn]
  * @returns {string}
  */
-export function content_type(connection, ctype) {
+export function content_type(connection, ctype, txn = connection.transaction) {
   const plugin = this
 
   const ct_match = ctype.match(plugin.re.ct)
   if (!ct_match || !ct_match[1]) return 'unknown/unknown'
 
   connection.logdebug(plugin, `found content type: ${ct_match[1]}`)
-  connection.transaction.notes.attachment_ctypes.push(ct_match[1])
+  txn.notes.attachment_ctypes.push(ct_match[1])
   return ct_match[1].toLowerCase()
 }
 
@@ -583,121 +600,93 @@ export function isArchive(file_ext) {
   return false
 }
 
+// A message can have several archives. The answer to one doesn't soften the refusal of another.
+function set_result(txn, code, message) {
+  if (txn.notes.attachment_result?.[0] === DENY) return
+  txn.notes.attachment_result = [code, message]
+}
+
+async function save_stream(stream, file_name, signal) {
+  const ws = addAbortSignal(signal, fs.createWriteStream(file_name))
+  const saved = finished(ws)
+  stream.pipe(ws)
+  stream.resume()
+  await saved
+}
+
+async function inspect_archive(plugin, connection, txn, filename, file_name) {
+  connection.pause()
+  let files
+  try {
+    files = await plugin.unarchive_recursive(connection, file_name, filename)
+  } catch (err) {
+    connection.logerror(plugin, err.message)
+    files = err.files ?? []
+    if (err.refusal) set_result(txn, DENY, err.refusal)
+    else if (!connection.relaying) set_result(txn, DENYSOFT, 'Error unpacking archive')
+  } finally {
+    connection.resume()
+  }
+  txn.notes.attachment_archive_files = txn.notes.attachment_archive_files.concat(files)
+}
+
+const DROPPED = new Error('the message was dropped')
+
+/** @type {WeakMap<object, Set<AbortController>>} the unfinished saves of a transaction */
+const saves = new WeakMap()
+
+// Haraka doesn't end the attachment streams of a message that it drops
+export function hook_reset_transaction(next, connection) {
+  for (const save of saves.get(connection.transaction) ?? []) save.abort(DROPPED)
+  next()
+}
+
+async function save_and_inspect(plugin, connection, filename, stream) {
+  const txn = connection.transaction // unset by a disconnect
+  const save = new AbortController()
+  if (!saves.has(txn)) saves.set(txn, new Set())
+  saves.get(txn).add(save)
+  stream.on('error', (err) => save.abort(err))
+
+  const tmpfiles = []
+  try {
+    const { name, fd } = await plugin.createTmp()
+    tmpfiles.push([fd, name])
+    await save_stream(stream, name, save.signal)
+    save.signal.throwIfAborted()
+    await inspect_archive(plugin, connection, txn, filename, name)
+  } catch (err) {
+    const { message } = save.signal.reason ?? err
+    if (save.signal.reason === DROPPED) connection.logdebug(plugin, message)
+    else connection.logerror(plugin, `Error writing tempfile: ${message}`)
+    set_result(txn, DENYSOFT, message)
+  }
+  saves.get(txn).delete(save)
+  plugin.deleteTempFiles(plugin, connection, { tmpfiles })
+  stream.resume()
+}
+
 export function start_attachment(connection, ctype, filename, body, stream) {
-  const plugin = this
   const txn = connection?.transaction
+  if (filename) txn.notes.attachment_files.push(filename)
 
-  function next() {
-    if (txn?.notes?.attachment_next && txn.notes.attachment_count === 0) {
-      return txn.notes.attachment_next()
-    }
-  }
-
-  let file_ext = '.unknown'
-
-  if (filename) {
-    file_ext = plugin.file_extension(filename)
-    txn.notes.attachment_files.push(filename)
-  }
-
-  plugin.compute_and_log_md5sum(connection, ctype, filename, stream)
+  this.compute_and_log_md5sum(connection, ctype, filename, stream)
 
   if (!filename) return
 
-  connection.logdebug(plugin, `found attachment file: ${filename}`)
-  if (plugin.archives_disabled || !plugin.isArchive(file_ext)) return
+  connection.logdebug(this, `found attachment file: ${filename}`)
+  const file_ext = this.file_extension(filename)
+  if (this.archives_disabled || !this.isArchive(file_ext)) return
 
-  connection.logdebug(plugin, `found ${file_ext} on archive list`)
+  connection.logdebug(this, `found ${file_ext} on archive list`)
   txn.notes.attachment_count++
 
   stream.connection = connection
   stream.pause()
 
-  tmp.file((err, fn, fd) => {
-    function cleanup() {
-      fs.close(fd, () => {
-        connection.logdebug(plugin, `closed fd: ${fd}`)
-        fs.unlink(fn, () => {
-          connection.logdebug(plugin, `unlinked: ${fn}`)
-        })
-      })
-      stream.resume()
-    }
-    if (err) {
-      txn.notes.attachment_result = [DENYSOFT, err.message]
-      connection.logerror(plugin, `Error writing tempfile: ${err.message}`)
-      txn.notes.attachment_count--
-      stream.resume()
-      return next()
-    }
-    connection.logdebug(plugin, `Got tmpfile: attachment="${filename}" tmpfile="${fn}" fd=${fd}`)
-
-    const ws = fs.createWriteStream(fn)
-    stream.pipe(ws)
-    stream.resume()
-
-    let ws_error
-    ws.on('error', (error) => {
-      ws_error = error
-    })
-
-    // a WriteStream emits 'close' after 'error' too
-    ws.on('close', () => {
-      if (ws_error) {
-        txn.notes.attachment_count--
-        txn.notes.attachment_result = [DENYSOFT, ws_error.message]
-        connection.logerror(plugin, `stream error: ${ws_error.message}`)
-        cleanup()
-        return next()
-      }
-      connection.logdebug(plugin, 'end of stream reached')
-      connection.pause()
-      plugin
-        .unarchive_recursive(connection, fn, filename)
-        .then((files) => {
-          txn.notes.attachment_count--
-          cleanup()
-          txn.notes.attachment_archive_files = txn.notes.attachment_archive_files.concat(files)
-          connection.resume()
-          next()
-        })
-        .catch((error) => {
-          txn.notes.attachment_count--
-          cleanup()
-          connection.logerror(plugin, error.message)
-          if (error.message === 'maximum archive depth exceeded') {
-            txn.notes.attachment_result = [
-              DENY,
-              'Message contains nested archives exceeding the maximum depth',
-            ]
-          } else if (error.message === 'archive total bytes exceeded') {
-            txn.notes.attachment_result = [
-              DENY,
-              'Message contains an archive whose decompressed size exceeds the limit',
-            ]
-          } else if (error.message === 'archive total entries exceeded') {
-            txn.notes.attachment_result = [
-              DENY,
-              'Message contains an archive whose entry count exceeds the limit',
-            ]
-          } else if (error.message === 'archive encrypted') {
-            if (!plugin.cfg.archive.allow_encrypted && !plugin.cfg.main.allow_encrypted_archives) {
-              txn.notes.attachment_result = [DENY, 'Message contains encrypted archive']
-            }
-          } else if (/Mac metadata is too large/i.test(error.message)) {
-            // Skip this error
-          } else {
-            if (!connection.relaying) {
-              txn.notes.attachment_result = [DENYSOFT, 'Error unpacking archive']
-            }
-          }
-
-          const files = error.files || []
-          txn.notes.attachment_archive_files = txn.notes.attachment_archive_files.concat(files)
-          connection.resume()
-          next()
-        })
-    })
+  save_and_inspect(this, connection, filename, stream).then(() => {
+    txn.notes.attachment_count--
+    if (txn.notes.attachment_count === 0) txn.notes.attachment_next?.()
   })
 }
 

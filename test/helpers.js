@@ -1,6 +1,9 @@
 import assert from 'node:assert'
+import child_process from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
+import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
 import { Writable } from 'node:stream'
 import { describe, it, beforeEach } from 'node:test'
@@ -123,7 +126,7 @@ describe('internal helper functions', () => {
     const ctx = {}
     const ws = sink((_chunk, _enc, cb) => cb(new Error('ENOSPC')))
     await assert.rejects(print(forever, ctx, ws))
-    assert.equal(ctx.writeError.message, 'ENOSPC')
+    assert.equal(ctx.error.message, 'ENOSPC')
     assert.ok(!ctx.timeouted)
   })
 
@@ -131,7 +134,7 @@ describe('internal helper functions', () => {
     const ctx = {}
     const ws = sink((_chunk, _enc, cb) => setTimeout(cb, 500, new Error('ENOSPC')))
     await print('console.log("hi")', ctx, ws)
-    assert.equal(ctx.writeError.message, 'ENOSPC')
+    assert.equal(ctx.error.message, 'ENOSPC')
   })
 
   it('timedOutSpawn stops an endless listing', async () => {
@@ -219,7 +222,7 @@ describe('internal helper functions', () => {
 
   it('unarchive_recursive reports a failed write', async () => {
     plugin.listFiles = async (_p, _c, _f, _prefix, _depth, ctx) => {
-      ctx.writeError = new Error('ENOSPC')
+      ctx.error = new Error('ENOSPC')
       return ['a.txt']
     }
     await assert.rejects(plugin.unarchive_recursive(connection, '/dev/null', 'a.zip'), {
@@ -246,6 +249,35 @@ describe('internal helper functions', () => {
       plugin.timedOutSpawn(plugin, connection, '/nonexistent/bsdtar', ['-tf', 'x'], {}, null, {}),
       /failed: .*ENOENT/,
     )
+  })
+
+  it('unarchive_recursive fails when bsdtar cannot be started', async () => {
+    plugin.cfg.timeout = 10_000
+    plugin.bsdtar_path = '/nonexistent/bsdtar'
+    await assert.rejects(
+      plugin.unarchive_recursive(connection, '/dev/null', 'a.zip'),
+      /archive extraction failed: .*ENOENT/,
+    )
+  })
+
+  it('timedOutSpawn rejects when there is no file descriptor for stdout', async (t) => {
+    t.mock.method(child_process, 'spawn', () => {
+      const child = new EventEmitter()
+      child.kill = () => {}
+      process.nextTick(() => child.emit('error', new Error('spawn EMFILE')))
+      return child
+    })
+    syncBuiltinESMExports()
+    t.after(() => {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+    })
+    for (const ws of [null, sink((_chunk, _enc, cb) => cb())]) {
+      const ctx = {}
+      await assert.rejects(print('', ctx, ws), /EMFILE/)
+      assert.equal(ctx.error.message, 'spawn EMFILE')
+      assert.equal(ws?.destroyed ?? true, true)
+    }
   })
 
   it('unarchive_recursive clears its timer', async () => {

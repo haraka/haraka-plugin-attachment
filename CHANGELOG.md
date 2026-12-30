@@ -4,6 +4,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+- fix(security): a disconnect during an attachment no longer crashes
+- fix(security): a dropped message no longer leaks open files
+- fix(security): running out of open files no longer crashes
+- fix(security): tempfail archives when bsdtar can't start
+- fix: a temporary failure no longer hides a refusal
+- change: simplify start_attachment
+
 ### [2.0.3] - 2026-12-30
 
 - fix(security): stop extraction at max_total_bytes
