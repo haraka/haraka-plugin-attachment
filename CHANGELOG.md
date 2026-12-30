@@ -4,6 +4,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+- fix(security): stop extraction at max_total_bytes
+- fix(security): failed extraction write no longer crashes
+- fix(security): cap the size of archive listings
+- fix(security): limit bsdtar processes per message
+- fix: archive totals cover the whole message
+
 ### [2.0.2] - 2026-12-12
 
 - fix: log each attachment once
