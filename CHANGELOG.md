@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.4] - 2026-12-30
+
 - fix(security): a disconnect during an attachment no longer crashes
 - fix(security): a dropped message no longer leaks open files
 - fix(security): running out of open files no longer crashes
@@ -153,3 +155,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [2.0.1]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.1
 [2.0.2]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.2
 [2.0.3]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.3
+[2.0.4]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.4
