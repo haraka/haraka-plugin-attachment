@@ -2,6 +2,7 @@ import assert from 'node:assert'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { Writable } from 'node:stream'
 import { describe, it, beforeEach } from 'node:test'
 
 import { makeConnection, makePlugin } from '@haraka/test-fixtures'
@@ -97,6 +98,149 @@ describe('internal helper functions', () => {
     },
   )
 
+  const print = (code, ctx, ws) => {
+    plugin.cfg.timeout = 10_000
+    return plugin.timedOutSpawn(plugin, connection, process.execPath, ['-e', code], {}, ws, ctx)
+  }
+  const forever = `const b = Buffer.alloc(65536, 'a'); const w = () => { while (process.stdout.write(b)); process.stdout.once('drain', w) }; w()`
+  const sink = (write) => new Writable({ write })
+
+  it('timedOutSpawn stops a command whose output exceeds max_total_bytes', async () => {
+    plugin.cfg.archive.max_total_bytes = 1_000_000
+    const ctx = {}
+    let written = 0
+    const ws = sink((chunk, _enc, cb) => {
+      written += chunk.length
+      cb()
+    })
+    await assert.rejects(print(forever, ctx, ws))
+    assert.ok(ctx.bytesExceeded)
+    assert.ok(!ctx.timeouted)
+    assert.ok(written < 3_000_000, `${written} bytes were written`)
+  })
+
+  it('timedOutSpawn stops a command whose output cannot be written', async () => {
+    const ctx = {}
+    const ws = sink((_chunk, _enc, cb) => cb(new Error('ENOSPC')))
+    await assert.rejects(print(forever, ctx, ws))
+    assert.equal(ctx.writeError.message, 'ENOSPC')
+    assert.ok(!ctx.timeouted)
+  })
+
+  it('timedOutSpawn notes a write that fails after the command has ended', async () => {
+    const ctx = {}
+    const ws = sink((_chunk, _enc, cb) => setTimeout(cb, 500, new Error('ENOSPC')))
+    await print('console.log("hi")', ctx, ws)
+    assert.equal(ctx.writeError.message, 'ENOSPC')
+  })
+
+  it('timedOutSpawn stops an endless listing', async () => {
+    plugin.cfg.archive.max_total_entries = 10
+    const ctx = {}
+    await assert.rejects(print(forever, ctx, null))
+    assert.ok(ctx.entriesExceeded)
+    assert.ok(!ctx.timeouted)
+  })
+
+  it('unarchive_recursive waits for other extractions when a tmp file cannot be created', async () => {
+    plugin.cfg.timeout = 10_000
+    plugin.listArchive = async () => ['a.zip', 'b.zip']
+    let extracted = false
+    plugin.unpackArchive = async (_p, _c, _in, file) => {
+      if (file === 'a.zip') throw new Error('ENOSPC')
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      extracted = true
+    }
+    let deleted_after
+    plugin.deleteTempFiles = () => (deleted_after = extracted)
+    await assert.rejects(
+      plugin.unarchive_recursive(connection, '/dev/null', 'c.zip'),
+      /archive extraction failed: ENOSPC/,
+    )
+    assert.ok(deleted_after)
+  })
+
+  describe('max_processes', () => {
+    const wait = () => new Promise((resolve) => setTimeout(resolve, 5))
+    let running, most, unpacked
+    const busy = async () => {
+      most = Math.max(most, ++running)
+      await wait()
+      running--
+    }
+
+    beforeEach(() => {
+      running = most = unpacked = 0
+      plugin.cfg.timeout = 10_000
+      plugin.cfg.archive.max_processes = 3
+      plugin.listArchive = async (_p, _c, in_file) => {
+        await busy()
+        return in_file === 'nested' ? ['a.txt'] : Array.from({ length: 10 }, (_, i) => `${i}.zip`)
+      }
+      plugin.unpackArchive = async () => {
+        unpacked++
+        await busy()
+        return { name: 'nested' }
+      }
+    })
+
+    it('limits all archives of a message together', async () => {
+      const results = await Promise.all(
+        ['a.zip', 'b.zip'].map((name) => plugin.unarchive_recursive(connection, name, name)),
+      )
+      assert.deepEqual(
+        results.map((files) => files.length),
+        [20, 20],
+      )
+      assert.equal(most, 3)
+      assert.equal(connection.transaction.notes.attachment_totals.running, 0)
+    })
+
+    it('starts nothing that was waiting when the time ran out', async () => {
+      plugin.cfg.timeout = 60
+      const unpackArchive = plugin.unpackArchive
+      plugin.unpackArchive = async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        return unpackArchive(...args)
+      }
+      await assert.rejects(plugin.unarchive_recursive(connection, 'a.zip', 'a.zip'), /timeouted/)
+      assert.equal(unpacked, 3)
+      assert.equal(connection.transaction.notes.attachment_totals.running, 0)
+    })
+
+    it('frees the place of a task that failed', async () => {
+      plugin.unpackArchive = async () => {
+        throw new Error('ENOSPC')
+      }
+      await assert.rejects(plugin.unarchive_recursive(connection, 'a.zip', 'a.zip'), /ENOSPC/)
+      assert.equal(connection.transaction.notes.attachment_totals.running, 0)
+    })
+  })
+
+  it('unarchive_recursive reports a failed write', async () => {
+    plugin.listFiles = async (_p, _c, _f, _prefix, _depth, ctx) => {
+      ctx.writeError = new Error('ENOSPC')
+      return ['a.txt']
+    }
+    await assert.rejects(plugin.unarchive_recursive(connection, '/dev/null', 'a.zip'), {
+      message: 'archive extraction failed: ENOSPC',
+      files: ['a.txt'],
+    })
+  })
+
+  it('unarchive_recursive shares the totals among the archives of a message', async () => {
+    plugin.cfg.archive.max_total_entries = 3
+    plugin.listArchive = async () => ['a', 'b']
+    await plugin.unarchive_recursive(connection, '/dev/null', 'a.zip')
+    await assert.rejects(
+      plugin.unarchive_recursive(connection, '/dev/null', 'b.zip'),
+      /archive total entries exceeded/,
+    )
+    const next_message = makeConnection({ withTxn: true })
+    next_message.logdebug = next_message.loginfo = () => {}
+    await plugin.unarchive_recursive(next_message, '/dev/null', 'c.zip')
+  })
+
   it('timedOutSpawn rejects when the command cannot be spawned', async () => {
     await assert.rejects(
       plugin.timedOutSpawn(plugin, connection, '/nonexistent/bsdtar', ['-tf', 'x'], {}, null, {}),
@@ -186,13 +330,11 @@ describe('internal helper functions', () => {
       depthExceeded: false,
       bytesExceeded: false,
       entriesExceeded: false,
-      totalBytes: 0,
-      totalEntries: 0,
     }
     plugin.listArchive = async () => ['a', 'b', 'c', 'd']
     plugin.processFile = async () => []
     await plugin.listFiles(plugin, connection, '/dev/null', '', 0, ctx)
     assert.ok(ctx.entriesExceeded, 'entriesExceeded should be set')
-    assert.equal(ctx.totalEntries, 4)
+    assert.equal(ctx.totals.entries, 4)
   })
 })

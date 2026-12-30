@@ -57,6 +57,11 @@ At INFO level logging this plugin will output the filename and type of each atta
     archive expanded for a single message. Default 1000. When the running
     total exceeds this budget the message is rejected.
 
+  * max_processes=8
+
+    Maximum number of bsdtar processes running at once for a single
+    message. The others wait, and `timeout` includes the wait.
+
     [archive]
 
   * extensions=zip,tar,tgz,taz,z,gz,rar,7z

@@ -57,6 +57,7 @@ export function load_attachment_ini() {
 
   this.cfg.archive.max_total_bytes = parseInt(this.cfg.archive.max_total_bytes, 10) || 100 * 1024 * 1024
   this.cfg.archive.max_total_entries = parseInt(this.cfg.archive.max_total_entries, 10) || 1000
+  this.cfg.archive.max_processes = Math.max(parseInt(this.cfg.archive.max_processes, 10) || 8, 1)
 
   this.load_disallowed_extns()
 }
@@ -146,6 +147,42 @@ export function options_to_object(options) {
   return false
 }
 
+// longer than any path that bsdtar can be expected to list
+const MAX_LISTED_NAME = 4096
+
+/** @returns {number} the new total */
+function add_to_total(ctx, name, amount) {
+  ctx.totals ??= {}
+  return (ctx.totals[name] = (ctx.totals[name] ?? 0) + amount)
+}
+
+const is_stopped = (ctx) =>
+  Boolean(ctx.timeouted || ctx.bytesExceeded || ctx.entriesExceeded || ctx.writeError)
+
+/**
+ * Runs a task once fewer than `max` others of the same message are running.
+ *
+ * @template T
+ * @param {any} ctx
+ * @param {number} max
+ * @param {() => Promise<T>} task must not wait for another task, which may be queued behind it
+ * @returns {Promise<T | undefined>} undefined when extraction was stopped while the task waited
+ */
+async function run_limited(ctx, max, task) {
+  const totals = (ctx.totals ??= {})
+  const waiting = (totals.waiting ??= [])
+  if (totals.running >= max) await new Promise((resolve) => waiting.push(resolve))
+  else add_to_total(ctx, 'running', 1)
+
+  try {
+    if (!is_stopped(ctx)) return await task()
+  } finally {
+    // the next task takes over the place of this one
+    if (waiting.length) waiting.shift()()
+    else add_to_total(ctx, 'running', -1)
+  }
+}
+
 /**
  * @param {any} plugin
  * @param {any} connection
@@ -171,10 +208,28 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       reject(`command "${cmd_path} ${args}" timed out`)
     }, plugin.cfg.timeout)
 
+    const { max_total_bytes, max_total_entries } = plugin.cfg.archive
     if (pipe_stdout_ws) {
+      p.stdout.on('data', (data) => {
+        if (add_to_total(ctx, 'bytes', data.length) > max_total_bytes) {
+          ctx.bytesExceeded = true
+          p.kill()
+        }
+      })
+      pipe_stdout_ws.on('error', (err) => {
+        ctx.writeError ??= err
+        p.kill()
+      })
       p.stdout.pipe(pipe_stdout_ws)
     } else {
-      p.stdout.on('data', (data) => (output += data))
+      p.stdout.on('data', (data) => {
+        if (ctx.entriesExceeded) return
+        output += data
+        if (add_to_total(ctx, 'listed', data.length) > max_total_entries * MAX_LISTED_NAME) {
+          ctx.entriesExceeded = true
+          p.kill()
+        }
+      })
     }
 
     p.stderr.on('data', (data) => {
@@ -311,22 +366,16 @@ export async function processFile(plugin, connection, in_file, prefix, file, dep
 
   connection.logdebug(plugin, `need to extract file: ${prefix ? `${prefix}/` : ''}${file}`)
 
-  const t = await this.unpackArchive(plugin, connection, in_file, file, ctx)
-
-  // Account for decompressed bytes before recursing — short-circuit if
-  // the cumulative size has crossed the budget. The extraction itself
-  // already happened (timedOutSpawn → bsdtar), so this is a stop-the-
-  // recursion guard rather than a stop-the-write guard.
+  let t
   try {
-    const stat = await fs.promises.stat(t.name)
-    ctx.totalBytes = (ctx.totalBytes || 0) + stat.size
-    if (ctx.totalBytes > plugin.cfg.archive.max_total_bytes) {
-      ctx.bytesExceeded = true
-      return result
-    }
-  } catch (ignore) {
-    // tmpfile vanished or couldn't be stat'd — skip the budget check
+    t = await run_limited(ctx, plugin.cfg.archive.max_processes, () =>
+      this.unpackArchive(plugin, connection, in_file, file, ctx),
+    )
+  } catch (err) {
+    // rejecting would delete the tmp files while others are still being extracted
+    ctx.writeError ??= err
   }
+  if (is_stopped(ctx)) return result
 
   try {
     result = result.concat(
@@ -360,7 +409,7 @@ export async function listFiles(plugin, connection, in_file, prefix, depth, ctx)
     return result
   }
 
-  if (ctx.bytesExceeded || ctx.entriesExceeded) return result
+  if (is_stopped(ctx)) return result
 
   if (depth >= plugin.cfg.archive.max_depth) {
     ctx.depthExceeded = true
@@ -368,10 +417,12 @@ export async function listFiles(plugin, connection, in_file, prefix, depth, ctx)
     return result
   }
 
-  const fls = await this.listArchive(plugin, connection, in_file, ctx)
+  const fls =
+    (await run_limited(ctx, plugin.cfg.archive.max_processes, () =>
+      this.listArchive(plugin, connection, in_file, ctx),
+    )) ?? []
 
-  ctx.totalEntries = (ctx.totalEntries || 0) + fls.length
-  if (ctx.totalEntries > plugin.cfg.archive.max_total_entries) {
+  if (add_to_total(ctx, 'entries', fls.length) > plugin.cfg.archive.max_total_entries) {
     ctx.entriesExceeded = true
     connection.logdebug(plugin, `archive entry count exceeded with ${prefix ? `${prefix}/` : ''}${in_file}`)
     return result
@@ -410,8 +461,9 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     depthExceeded: false,
     bytesExceeded: false,
     entriesExceeded: false,
-    totalBytes: 0,
-    totalEntries: 0,
+    writeError: undefined,
+    // shared by every archive of the message
+    totals: connection.transaction ? (connection.transaction.notes.attachment_totals ??= {}) : {},
   }
 
   const timer = setTimeout(() => {
@@ -436,6 +488,10 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     throw err
   } else if (ctx.entriesExceeded) {
     const err = new Error('archive total entries exceeded')
+    err.files = files
+    throw err
+  } else if (ctx.writeError) {
+    const err = new Error(`archive extraction failed: ${ctx.writeError.message}`)
     err.files = files
     throw err
   } else if (ctx.depthExceeded) {
