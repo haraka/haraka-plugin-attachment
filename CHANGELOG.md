@@ -4,11 +4,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+### [2.0.3] - 2026-12-30
+
 - fix(security): stop extraction at max_total_bytes
 - fix(security): failed extraction write no longer crashes
 - fix(security): cap the size of archive listings
 - fix(security): limit bsdtar processes per message
 - fix: archive totals cover the whole message
+- deps: bump versions
 
 ### [2.0.2] - 2026-12-12
 
@@ -130,3 +133,4 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 [2.0.0]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.0
 [2.0.1]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.1
 [2.0.2]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.2
+[2.0.3]: https://github.com/haraka/haraka-plugin-attachment/releases/tag/v2.0.3

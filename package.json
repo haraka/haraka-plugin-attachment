@@ -3,7 +3,7 @@
   "name": "haraka-plugin-attachment",
   "license": "MIT",
   "description": "A message attachment scanning plugin for Haraka",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "homepage": "https://github.com/haraka/haraka-plugin-attachment",
   "repository": {
     "type": "git",
@@ -39,13 +39,12 @@
   "dependencies": {
     "tmp": "^0.2.7"
   },
-  "optionalDependencies": {},
   "devDependencies": {
     "@haraka/constants": "^2.0.0",
     "@haraka/eslint-config": "^3.0.1",
-    "@haraka/test-fixtures": "^2.0.1",
+    "@haraka/test-fixtures": "^3.1.0",
     "@types/node": "^26.6.12",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "bugs": {
     "url": "https://github.com/haraka/haraka-plugin-attachment/issues"
