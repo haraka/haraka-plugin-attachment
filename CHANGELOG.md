@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - fix(security): cap the size of archive listings
 - fix(security): limit bsdtar processes per message
 - fix: archive totals cover the whole message
+- deps: bump versions
 
 ### [2.0.2] - 2026-12-12
 
