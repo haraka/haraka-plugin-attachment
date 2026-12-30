@@ -37,6 +37,7 @@
     "versions:fix": "npx npm-dep-mgr update"
   },
   "dependencies": {
+    "libmime": "^5.6.6",
     "tmp": "^0.2.7"
   },
   "devDependencies": {

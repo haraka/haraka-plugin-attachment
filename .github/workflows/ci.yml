@@ -28,9 +28,13 @@ jobs:
   coverage:
     uses: haraka/.github/.github/workflows/coverage.yml@master
     secrets: inherit
+    with:
+      apt: libarchive-tools # bsdtar
 
   ubuntu:
     uses: haraka/.github/.github/workflows/ubuntu.yml@master
+    with:
+      apt: libarchive-tools # bsdtar
 
   windows:
     uses: haraka/.github/.github/workflows/windows.yml@master

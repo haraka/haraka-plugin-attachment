@@ -8,7 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - fix(security): a dropped message no longer leaks open files
 - fix(security): running out of open files no longer crashes
 - fix(security): tempfail archives when bsdtar can't start
+- fix(security): open every nested archive, whatever its name
+- fix(security): refuse nested archives with the same name
+- fix(security): check the names in damaged archives
+- fix(security): refuse archives with encrypted listings
+- fix(security): tempfail when bsdtar crashes
+- fix(security): don't hold temp files open
+- fix(security): ignore trailing dots and spaces in names
+- fix(security): check the names of inline text parts
+- fix(security): open an archive if any name is one
+- fix(security): accept .exe and *.exe as extensions
 - fix: a temporary failure no longer hides a refusal
+- fix: unpacking stops when timeout has passed
+- fix: forget deleted temp files
 - change: simplify start_attachment
 
 ### [2.0.3] - 2026-12-30
