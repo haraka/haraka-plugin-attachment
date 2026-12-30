@@ -39,7 +39,6 @@
   "dependencies": {
     "tmp": "^0.2.7"
   },
-  "optionalDependencies": {},
   "devDependencies": {
     "@haraka/constants": "^2.0.0",
     "@haraka/eslint-config": "^3.0.1",
