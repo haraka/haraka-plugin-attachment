@@ -378,6 +378,20 @@ describe('compute_and_log_md5sum', () => {
   })
 })
 
+it('an attachment that ends after a disconnect is logged', async () => {
+  const p = makePlugin('attachment', { register: false })
+  const c = makeConnection({ withTxn: true })
+  const { notes } = c.transaction
+  notes.attachments = []
+  notes.attachment_ctypes = []
+  const stream = new PassThrough()
+  p.compute_and_log_md5sum(c, 'application/zip', 'a.zip', stream)
+  c.transaction = null
+  stream.end('data')
+  await new Promise((resolve) => stream.once('close', resolve).once('end', resolve))
+  assert.equal(notes.attachments.length, 1)
+})
+
 describe('check_attachments', () => {
   const mkPlugin = (re = {}) => {
     const p = makePlugin('attachment', { register: false })
@@ -678,10 +692,10 @@ describe('start_attachment error paths', () => {
 
   for (const [flags, relaying, expected] of [
     [{ bytesExceeded: true, timeouted: true }, false, constants.DENY],
-    [{ depthExceeded: true, writeError: new Error('ENOSPC') }, true, constants.DENY],
+    [{ depthExceeded: true, error: new Error('ENOSPC') }, true, constants.DENY],
     [{ entriesExceeded: true }, true, constants.DENY],
     [{ timeouted: true }, false, constants.DENYSOFT],
-    [{ writeError: new Error('ENOSPC') }, false, constants.DENYSOFT],
+    [{ error: new Error('ENOSPC') }, false, constants.DENYSOFT],
     [{ timeouted: true }, true, undefined],
   ]) {
     it(`${Object.keys(flags).join(' and ')}, relaying=${relaying}`, async () => {
@@ -695,6 +709,41 @@ describe('start_attachment error paths', () => {
       assert.equal(notes.attachment_result?.[0], expected)
     })
   }
+
+  it('deletes the tmp file of a message that is dropped', async () => {
+    const { p, c, notes } = setup()
+    p.unarchive_recursive = async () => assert.fail('unarchive_recursive should not run')
+    let name
+    const createTmp = p.createTmp
+    p.createTmp = async () => {
+      const t = await createTmp()
+      name = t.name
+      return t
+    }
+    const ended = new Promise((resolve) => (notes.attachment_next = resolve))
+    const deleted = new Promise((resolve) => {
+      c.logdebug = (_p, msg) => String(msg).startsWith('deleted tempfile') && resolve()
+    })
+    const stream = new PassThrough()
+    p.start_attachment(c, 'application/zip', 'a.zip', null, stream)
+    stream.write('data')
+    while (!name) await new Promise((resolve) => setTimeout(resolve, 5))
+    p.hook_reset_transaction(() => {}, c)
+    c.transaction = null
+    await Promise.all([ended, deleted])
+    assert.equal(fs.existsSync(name), false)
+    assert.equal(notes.attachment_count, 0)
+  })
+
+  it('an attachment stream error DENYSOFTs', async () => {
+    const { p, c, notes } = setup()
+    const ended = new Promise((resolve) => (notes.attachment_next = resolve))
+    const stream = new PassThrough()
+    p.start_attachment(c, 'application/zip', 'a.zip', null, stream)
+    stream.emit('error', new Error('buffer exceeded'))
+    await ended
+    assert.deepEqual(notes.attachment_result, [constants.DENYSOFT, 'buffer exceeded'])
+  })
 
   it('records every name of a very long listing', async () => {
     const { p, c, notes } = setup()

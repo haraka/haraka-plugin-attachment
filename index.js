@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { addAbortSignal } from 'node:stream'
 import { finished } from 'node:stream/promises'
 
 import tmp from 'tmp'
@@ -158,8 +159,7 @@ function add_to_total(ctx, name, amount) {
   return (ctx.totals[name] = (ctx.totals[name] ?? 0) + amount)
 }
 
-const is_stopped = (ctx) =>
-  Boolean(ctx.timeouted || ctx.bytesExceeded || ctx.entriesExceeded || ctx.writeError)
+const is_stopped = (ctx) => Boolean(ctx.timeouted || ctx.bytesExceeded || ctx.entriesExceeded || ctx.error)
 
 /**
  * Runs a task once fewer than `max` others of the same message are running.
@@ -210,6 +210,20 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       reject(`command "${cmd_path} ${args}" timed out`)
     }, plugin.cfg.timeout)
 
+    pipe_stdout_ws?.on('error', (err) => {
+      ctx.error ??= err
+      p.kill()
+    })
+
+    p.on('error', (err) => {
+      ctx.error ??= err
+      clearTimeout(timer)
+      pipe_stdout_ws?.destroy()
+      reject(`"${cmd_path} ${args.join(' ')}" failed: ${err.message}`)
+    })
+
+    if (!p.stdout) return // out of file descriptors: only 'error' follows
+
     const { max_total_bytes, max_total_entries } = plugin.cfg.archive
     if (pipe_stdout_ws) {
       p.stdout.on('data', (data) => {
@@ -217,10 +231,6 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
           ctx.bytesExceeded = true
           p.kill()
         }
-      })
-      pipe_stdout_ws.on('error', (err) => {
-        ctx.writeError ??= err
-        p.kill()
       })
       p.stdout.pipe(pipe_stdout_ws)
     } else {
@@ -241,11 +251,6 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       connection.logdebug(plugin, `"${cmd_path} ${args.join(' ')}": ${data}`)
     })
 
-    p.on('error', (err) => {
-      clearTimeout(timer)
-      reject(`"${cmd_path} ${args.join(' ')}" failed: ${err.message}`)
-    })
-
     // 'exit' can fire before stdout is drained and before the piped file is written
     p.on('close', (code, signal) => {
       if (timeout) return
@@ -260,7 +265,7 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
       }
 
       if (pipe_stdout_ws) {
-        // a failed write is in ctx.writeError
+        // a failed write is in ctx.error
         finished(pipe_stdout_ws)
           .catch(() => {})
           .then(() => resolve(output))
@@ -378,7 +383,7 @@ export async function processFile(plugin, connection, in_file, prefix, file, dep
     )
   } catch (err) {
     // rejecting would delete the tmp files while others are still being extracted
-    ctx.writeError ??= err
+    ctx.error ??= err
   }
   if (is_stopped(ctx)) return result
 
@@ -466,7 +471,7 @@ const extraction_failures = [
   },
   { flag: 'encrypted', message: 'archive encrypted', refusal: 'Message contains encrypted archive' },
   { flag: 'timeouted', message: 'archive extraction timeouted' },
-  { flag: 'writeError', message: 'archive extraction failed' },
+  { flag: 'error', message: 'archive extraction failed' },
 ]
 
 /**
@@ -491,7 +496,7 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     depthExceeded: false,
     bytesExceeded: false,
     entriesExceeded: false,
-    writeError: undefined,
+    error: undefined,
     // shared by every archive of the message
     totals: connection.transaction ? (connection.transaction.notes.attachment_totals ??= {}) : {},
   }
@@ -513,12 +518,13 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
   const failure = extraction_failures.find(({ flag }) => ctx[flag])
   if (!failure) return files
 
-  const detail = ctx.writeError && failure.flag === 'writeError' ? `: ${ctx.writeError.message}` : ''
+  const detail = ctx.error && failure.flag === 'error' ? `: ${ctx.error.message}` : ''
   throw Object.assign(new Error(failure.message + detail), { refusal: failure.refusal, files })
 }
 
 export function compute_and_log_md5sum(connection, ctype, filename, stream) {
   const plugin = this
+  const txn = connection.transaction // unset by a disconnect, after which the stream can still end
   const md5 = crypto.createHash('md5')
   let bytes = 0
 
@@ -531,16 +537,16 @@ export function compute_and_log_md5sum(connection, ctype, filename, stream) {
     stream.pause()
 
     const digest = md5.digest('hex') || ''
-    const ct = plugin.content_type(connection, ctype)
+    const ct = plugin.content_type(connection, ctype, txn)
 
-    connection.transaction.notes.attachments.push({
+    txn.notes.attachments.push({
       ctype: ct,
       filename,
       extension: plugin.file_extension(filename),
       md5: digest,
     })
 
-    connection.transaction.results.push(plugin, {
+    txn.results.push(plugin, {
       attach: {
         file: filename,
         ctype: ct,
@@ -568,16 +574,17 @@ export function file_extension(filename) {
 /**
  * @param {any} connection
  * @param {string} ctype
+ * @param {any} [txn]
  * @returns {string}
  */
-export function content_type(connection, ctype) {
+export function content_type(connection, ctype, txn = connection.transaction) {
   const plugin = this
 
   const ct_match = ctype.match(plugin.re.ct)
   if (!ct_match || !ct_match[1]) return 'unknown/unknown'
 
   connection.logdebug(plugin, `found content type: ${ct_match[1]}`)
-  connection.transaction.notes.attachment_ctypes.push(ct_match[1])
+  txn.notes.attachment_ctypes.push(ct_match[1])
   return ct_match[1].toLowerCase()
 }
 
@@ -599,8 +606,8 @@ function set_result(txn, code, message) {
   txn.notes.attachment_result = [code, message]
 }
 
-async function save_stream(stream, file_name) {
-  const ws = fs.createWriteStream(file_name)
+async function save_stream(stream, file_name, signal) {
+  const ws = addAbortSignal(signal, fs.createWriteStream(file_name))
   const saved = finished(ws)
   stream.pipe(ws)
   stream.resume()
@@ -623,18 +630,38 @@ async function inspect_archive(plugin, connection, txn, filename, file_name) {
   txn.notes.attachment_archive_files = txn.notes.attachment_archive_files.concat(files)
 }
 
+const DROPPED = new Error('the message was dropped')
+
+/** @type {WeakMap<object, Set<AbortController>>} the unfinished saves of a transaction */
+const saves = new WeakMap()
+
+// Haraka doesn't end the attachment streams of a message that it drops
+export function hook_reset_transaction(next, connection) {
+  for (const save of saves.get(connection.transaction) ?? []) save.abort(DROPPED)
+  next()
+}
+
 async function save_and_inspect(plugin, connection, filename, stream) {
-  const txn = connection.transaction // which a disconnect unsets
+  const txn = connection.transaction // unset by a disconnect
+  const save = new AbortController()
+  if (!saves.has(txn)) saves.set(txn, new Set())
+  saves.get(txn).add(save)
+  stream.on('error', (err) => save.abort(err))
+
   const tmpfiles = []
   try {
     const { name, fd } = await plugin.createTmp()
     tmpfiles.push([fd, name])
-    await save_stream(stream, name)
+    await save_stream(stream, name, save.signal)
+    save.signal.throwIfAborted()
     await inspect_archive(plugin, connection, txn, filename, name)
   } catch (err) {
-    connection.logerror(plugin, `Error writing tempfile: ${err.message}`)
-    set_result(txn, DENYSOFT, err.message)
+    const { message } = save.signal.reason ?? err
+    if (save.signal.reason === DROPPED) connection.logdebug(plugin, message)
+    else connection.logerror(plugin, `Error writing tempfile: ${message}`)
+    set_result(txn, DENYSOFT, message)
   }
+  saves.get(txn).delete(save)
   plugin.deleteTempFiles(plugin, connection, { tmpfiles })
   stream.resume()
 }
