@@ -4,6 +4,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Unreleased
 
+- fix: a temporary failure no longer hides a refusal
+- change: simplify start_attachment
+
 ### [2.0.3] - 2026-12-30
 
 - fix(security): stop extraction at max_total_bytes

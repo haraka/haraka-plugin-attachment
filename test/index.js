@@ -651,16 +651,73 @@ describe('start_attachment error paths', () => {
     it(`encrypted archive with allow_encrypted=${allow}`, (t, done) => {
       const { p, c, notes } = setup()
       p.cfg.archive.allow_encrypted = allow
-      p.unarchive_recursive = async () => {
-        throw new Error('archive encrypted')
+      p.listFiles = async (_p, _c, _f, _prefix, _depth, ctx) => {
+        ctx.encrypted = true
+        return ['a.zip/b.txt']
       }
       notes.attachment_next = () => {
         assert.deepEqual(notes.attachment_result, expected)
+        assert.deepEqual(notes.attachment_archive_files, ['a.zip/b.txt'])
         done()
       }
       const stream = new PassThrough()
       p.start_attachment(c, 'application/zip', 'a.zip', null, stream)
       stream.end('data')
+    })
+  }
+
+  const inspect = (p, c, names) =>
+    new Promise((resolve) => {
+      c.transaction.notes.attachment_next = resolve
+      for (const name of names) {
+        const stream = new PassThrough()
+        p.start_attachment(c, 'application/zip', name, null, stream)
+        stream.end('data')
+      }
+    })
+
+  for (const [flags, relaying, expected] of [
+    [{ bytesExceeded: true, timeouted: true }, false, constants.DENY],
+    [{ depthExceeded: true, writeError: new Error('ENOSPC') }, true, constants.DENY],
+    [{ entriesExceeded: true }, true, constants.DENY],
+    [{ timeouted: true }, false, constants.DENYSOFT],
+    [{ writeError: new Error('ENOSPC') }, false, constants.DENYSOFT],
+    [{ timeouted: true }, true, undefined],
+  ]) {
+    it(`${Object.keys(flags).join(' and ')}, relaying=${relaying}`, async () => {
+      const { p, c, notes } = setup()
+      c.relaying = relaying
+      p.listFiles = async (_p, _c, _f, _prefix, _depth, ctx) => {
+        Object.assign(ctx, flags)
+        return []
+      }
+      await inspect(p, c, ['a.zip'])
+      assert.equal(notes.attachment_result?.[0], expected)
+    })
+  }
+
+  it('records every name of a very long listing', async () => {
+    const { p, c, notes } = setup()
+    p.listFiles = async () => Array(200_000).fill('a.txt')
+    await inspect(p, c, ['a.zip'])
+    assert.equal(notes.attachment_result, undefined)
+    assert.equal(notes.attachment_archive_files.length, 200_000)
+  })
+
+  for (const order of [
+    ['refused.zip', 'slow.zip'],
+    ['slow.zip', 'refused.zip'],
+  ]) {
+    it(`a refusal stands when the archives finish as ${order.join(', ')}`, async () => {
+      const { p, c, notes } = setup()
+      p.listFiles = async (_p, _c, _f, name, _depth, ctx) => {
+        await new Promise((resolve) => setTimeout(resolve, 50 * order.indexOf(name)))
+        ctx[name === 'refused.zip' ? 'bytesExceeded' : 'timeouted'] = true
+        return []
+      }
+      await inspect(p, c, order)
+      assert.equal(notes.attachment_result[0], constants.DENY)
+      assert.equal(notes.attachment_count, 0)
     })
   }
 })
@@ -670,6 +727,13 @@ describe('config regressions', () => {
     const p = makePlugin('attachment', { register: false })
     p.load_attachment_ini()
     assert.strictEqual(p.cfg.archive.allow_encrypted, false)
+  })
+
+  it('the old allow_encrypted_archives still applies', () => {
+    const p = makePlugin('attachment', { register: false })
+    p.config.get = () => ({ main: { allow_encrypted_archives: true }, archive: { allow_encrypted: false } })
+    p.load_attachment_ini()
+    assert.equal(p.cfg.archive.allow_encrypted, true)
   })
 
   it('loads an attachment.ini without an [archive] section', (t) => {
