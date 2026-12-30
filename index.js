@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -5,6 +6,7 @@ import path from 'node:path'
 import { addAbortSignal } from 'node:stream'
 import { finished } from 'node:stream/promises'
 
+import libmime from 'libmime'
 import tmp from 'tmp'
 
 /** @type {{ ct: RegExp, [name: string]: RegExp | RegExp[] }} */
@@ -96,21 +98,25 @@ export function hook_init_master(next) {
 
 export { hook_init_master as hook_init_child }
 
-export function load_disallowed_extns() {
-  if (!this.cfg.main.disallowed_extensions) {
-    if (this.re) delete this.re.bad_extn
-    return
-  }
-
-  const extnList = this.cfg.main.disallowed_extensions
-    .replace(/\s+/g, ' ')
-    .split(/[;, ]/)
-    .map((e) => e.trim())
+// people write exe, .exe and *.exe
+const split_extns = (list) =>
+  list
+    .split(/[;,\s]+/)
+    .map((e) => e.replace(/^\*?\.?/, ''))
     .filter(Boolean)
-    .join('|')
 
+export function load_disallowed_extns() {
   if (!this.re) this.re = {}
-  this.re.bad_extn = new RegExp(`\\.(?:${extnList})$`, 'i')
+  delete this.re.bad_extn
+
+  const extns = split_extns(this.cfg.main.disallowed_extensions || '').filter((extn) => {
+    try {
+      return new RegExp(extn)
+    } catch (e) {
+      this.logerror(`skipping invalid disallowed extension: ${extn} (${e.message})`)
+    }
+  })
+  if (extns.length) this.re.bad_extn = new RegExp(`\\.(?:${extns.join('|')})$`, 'i')
 }
 
 export function load_n_compile_re(name, file) {
@@ -140,14 +146,8 @@ export function load_n_compile_re(name, file) {
 export function options_to_object(options) {
   if (!options) return false
 
-  const res = {}
-  for (const opt of options.toLowerCase().replace(/\s+/g, ' ').split(/[;, ]/)) {
-    if (!opt) continue
-    res[opt.trim()] = true
-  }
-
-  if (Object.keys(res).length) return res
-  return false
+  const extns = split_extns(options.toLowerCase())
+  return extns.length ? Object.fromEntries(extns.map((extn) => [extn, true])) : false
 }
 
 // longer than any path that bsdtar can be expected to list
@@ -185,7 +185,24 @@ async function run_limited(ctx, max, task) {
   }
 }
 
+// libarchive has no single message for this
+const ENCRYPTED = new RegExp(
+  [
+    'Incorrect passphrase',
+    'RAR encryption support unavailable',
+    'Encryption is not supported',
+    'Encryption is unsupported',
+    'is encrypted, but currently not supported',
+    'Reading encrypted data is not currently supported',
+    'Encrypted central directory is unsupported',
+    'Unknown encryption algorithm',
+    'Unsupported encryption format version',
+  ].join('|'),
+)
+
 /**
+ * Rejects with an Error that has the `output` and the start of `stderr` when the command fails.
+ *
  * @param {any} plugin
  * @param {any} connection
  * @param {string} cmd_path
@@ -193,22 +210,24 @@ async function run_limited(ctx, max, task) {
  * @param {import('node:child_process').SpawnOptions} env
  * @param {NodeJS.WritableStream | null} pipe_stdout_ws
  * @param {any} ctx
- * @returns {Promise<string>} stdout, when it isn't piped
+ * @returns {Promise<string>} stdout with one character per byte, when it isn't piped
  */
 export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pipe_stdout_ws, ctx) {
   connection.logdebug(plugin, `running "${cmd_path} ${args.join(' ')}"`)
 
   return new Promise(function (resolve, reject) {
     let output = ''
+    let stderr = ''
     const p = spawn(cmd_path, args, env)
 
     let timeout = false
+    const time_left = ctx.deadline === undefined ? plugin.cfg.timeout : ctx.deadline - Date.now()
     const timer = setTimeout(() => {
       timeout = ctx.timeouted = true
       p.kill()
 
       reject(`command "${cmd_path} ${args}" timed out`)
-    }, plugin.cfg.timeout)
+    }, time_left)
 
     pipe_stdout_ws?.on('error', (err) => {
       ctx.error ??= err
@@ -236,7 +255,7 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
     } else {
       p.stdout.on('data', (data) => {
         if (ctx.entriesExceeded) return
-        output += data
+        output += data.toString('latin1')
         if (add_to_total(ctx, 'listed', data.length) > max_total_entries * MAX_LISTED_NAME) {
           ctx.entriesExceeded = true
           p.kill()
@@ -245,45 +264,81 @@ export async function timedOutSpawn(plugin, connection, cmd_path, args, env, pip
     }
 
     p.stderr.on('data', (data) => {
-      if (String(data).includes('Incorrect passphrase')) {
-        ctx.encrypted = true
-      }
+      if (ENCRYPTED.test(data)) ctx.encrypted = true
+      if (stderr.length < 10_000) stderr += data
       connection.logdebug(plugin, `"${cmd_path} ${args.join(' ')}": ${data}`)
     })
 
     // 'exit' can fire before stdout is drained and before the piped file is written
-    p.on('close', (code, signal) => {
+    p.on('close', async (code, signal) => {
       if (timeout) return
       clearTimeout(timer)
 
-      if (code && code > 0) {
-        return reject(`"${cmd_path} ${args.join(' ')}" returned error code: ${code}`)
-      }
+      // a failed write is in ctx.error
+      if (pipe_stdout_ws) await finished(pipe_stdout_ws).catch(() => {})
 
-      if (signal) {
-        return reject(`"${cmd_path} ${args.join(' ')}" terminated by signal: ${signal}`)
-      }
+      if (!code && !signal) return resolve(output)
 
-      if (pipe_stdout_ws) {
-        // a failed write is in ctx.error
-        finished(pipe_stdout_ws)
-          .catch(() => {})
-          .then(() => resolve(output))
-      } else {
-        resolve(output)
-      }
+      const reason = signal ? `terminated by signal: ${signal}` : `returned error code: ${code}`
+      const err = new Error(`"${cmd_path} ${args.join(' ')}" ${reason}`)
+      if (signal && !is_stopped(ctx)) ctx.error = err // it crashed
+      reject(Object.assign(err, { output, stderr }))
     })
   })
 }
 
-/** @returns {Promise<{ name: string, fd: number }>} */
+/** @returns {Promise<{ name: string, remove: (done?: () => void) => void }>} */
 export function createTmp() {
   return new Promise((resolve, reject) => {
-    tmp.file((err, tmpfile, fd) => {
+    // a message can need a thousand of these: don't keep them open
+    tmp.file({ discardDescriptor: true }, (err, name, _fd, remove) => {
       if (err) return reject(err)
-      resolve({ name: tmpfile, fd })
+      resolve({ name, remove })
     })
   })
+}
+
+// In the C locale, newer libarchive versions fail to list names that aren't ASCII
+const bsdtar_options = { cwd: '/tmp', env: { LANG: 'C.UTF-8' } }
+
+/**
+ * bsdtar escapes the bytes that it can't print. Those that turn out to be UTF-8
+ * are decoded, and the others stay escaped, so that no two names become equal.
+ *
+ * @param {string} line of a listing, with one character per byte
+ * @returns {string}
+ */
+function listed_name(line) {
+  const raw = line.replace(/\\(?:([23][0-7]{2})|.)/g, (escape, octal) =>
+    octal ? String.fromCharCode(parseInt(octal, 8)) : escape,
+  )
+  const bytes = Buffer.from(raw, 'latin1')
+  if (isUtf8(bytes)) return bytes.toString()
+  return raw.replace(/[\x80-\xff]/g, (byte) => `\\${byte.charCodeAt(0).toString(8)}`)
+}
+
+// to bsdtar, ./a.zip, /a.zip and a.zip/. are the same name
+const entry_path = (name) => path.posix.join('/', name, '.')
+
+const C_ESCAPES = { a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
+
+/**
+ * @param {string} name from listed_name()
+ * @returns {Buffer} a bsdtar pattern that matches only this name
+ */
+function name_pattern(name) {
+  // bsdtar ignores this in an entry's name, but not in a pattern
+  while (name.endsWith('/.')) name = name.slice(0, -2)
+
+  const pattern = Buffer.from(name)
+    .toString('latin1')
+    .replace(/\\(?:([0-7]{3})|(.))|[*?[\]^$]/g, (match, octal, letter) => {
+      if (octal) return String.fromCharCode(parseInt(octal, 8))
+      if (letter) return C_ESCAPES[letter] ?? match
+      return `\\${match}`
+    })
+  // without the $, it would also match what is below a directory of this name
+  return Buffer.from(`${pattern}$\0`, 'latin1')
 }
 
 /**
@@ -296,9 +351,14 @@ export function createTmp() {
  */
 export async function unpackArchive(plugin, connection, in_file, file, ctx) {
   const t = await this.createTmp()
-  ctx.tmpfiles.push([t.fd, t.name])
+  ctx.tmpfiles.push(t)
 
-  connection.logdebug(plugin, `created tmp file: ${t.name} (fd=${t.fd}) for file ${file}`)
+  // an argument can't hold a name that isn't UTF-8
+  const pattern = await this.createTmp()
+  ctx.tmpfiles.push(pattern)
+  await fs.promises.writeFile(pattern.name, name_pattern(file))
+
+  connection.logdebug(plugin, `created tmp file: ${t.name} for file ${file}`)
 
   const tws = fs.createWriteStream(t.name)
   try {
@@ -306,8 +366,8 @@ export async function unpackArchive(plugin, connection, in_file, file, ctx) {
       plugin,
       connection,
       plugin.bsdtar_path,
-      ['-Oxf', in_file, `--include=${file}`, '--passphrase', 'deliberately_invalid'],
-      { cwd: '/tmp', env: { LANG: 'C' } },
+      ['-Oxf', in_file, '--null', '-T', pattern.name, '--passphrase', 'deliberately_invalid'],
+      bsdtar_options,
       tws,
       ctx,
     )
@@ -317,41 +377,38 @@ export async function unpackArchive(plugin, connection, in_file, file, ctx) {
   return t
 }
 
+// bsdtar takes a compressed text, such as a CSV file, for a list of file names in mtree format
+const NOT_AN_ARCHIVE = /^bsdtar: Missing type keyword in mtree/m
+
 /**
  * @param {any} plugin
  * @param {any} connection
  * @param {string} in_file
  * @param {any} ctx
- * @returns {Promise<string[]>}
+ * @returns {Promise<string[]>} those listed before an error, when the archive is damaged
  */
 export async function listArchive(plugin, connection, in_file, ctx) {
+  let lines
   try {
-    const lines = await this.timedOutSpawn(
+    lines = await this.timedOutSpawn(
       plugin,
       connection,
       plugin.bsdtar_path,
       ['-tf', in_file, '--passphrase', 'deliberately_invalid'],
-      { cwd: '/tmp', env: { LANG: 'C' } },
+      bsdtar_options,
       null,
       ctx,
     )
-    return String(lines)
-      .split(/\r?\n/)
-      .filter((fl) => fl)
   } catch (e) {
     connection.logdebug(plugin, e)
-    return []
+    lines = NOT_AN_ARCHIVE.test(e.stderr) ? '' : (e.output ?? '')
   }
+  return lines.split(/\r?\n/).filter(Boolean).map(listed_name)
 }
 
 export function deleteTempFiles(plugin, connection, ctx) {
-  for (const [fd, name] of ctx.tmpfiles) {
-    fs.close(fd, () => {
-      connection.logdebug(plugin, `closed fd: ${fd}`)
-      fs.unlink(name, () => {
-        connection.logdebug(plugin, `deleted tempfile: ${name}`)
-      })
-    })
+  for (const { name, remove } of ctx.tmpfiles) {
+    remove(() => connection.logdebug(plugin, `deleted tempfile: ${name}`))
   }
 }
 
@@ -370,7 +427,7 @@ export async function processFile(plugin, connection, in_file, prefix, file, dep
 
   connection.logdebug(plugin, `found file: ${prefix ? `${prefix}/` : ''}${file} depth=${depth}`)
 
-  if (!plugin.isArchive(path.extname(file.toLowerCase()))) {
+  if (!plugin.isArchive(plugin.file_extension(file))) {
     return result
   }
 
@@ -438,6 +495,20 @@ export async function listFiles(plugin, connection, in_file, prefix, depth, ctx)
     return result
   }
 
+  // bsdtar extracts those with the same name together, and only one would be inspected
+  const seen = new Set()
+  const repeated = new Set()
+  for (const file of fls) {
+    const name = entry_path(file)
+    if (seen.has(name)) repeated.add(name)
+    seen.add(name)
+  }
+  if (repeated.size) {
+    ctx.duplicated ||= fls.some(
+      (file) => plugin.isArchive(plugin.file_extension(file)) && repeated.has(entry_path(file)),
+    )
+  }
+
   await Promise.all(
     fls.map(async (file) => {
       const output = await this.processFile(plugin, connection, in_file, prefix, file, depth, ctx)
@@ -469,6 +540,11 @@ const extraction_failures = [
     message: 'maximum archive depth exceeded',
     refusal: 'Message contains nested archives exceeding the maximum depth',
   },
+  {
+    flag: 'duplicated',
+    message: 'nested archives with the same name',
+    refusal: 'Message contains nested archives with the same name',
+  },
   { flag: 'encrypted', message: 'archive encrypted', refusal: 'Message contains encrypted archive' },
   { flag: 'timeouted', message: 'archive extraction timeouted' },
   { flag: 'error', message: 'archive extraction failed' },
@@ -496,6 +572,8 @@ export async function unarchive_recursive(connection, f, archive_file_name) {
     depthExceeded: false,
     bytesExceeded: false,
     entriesExceeded: false,
+    duplicated: false,
+    deadline: Date.now() + this.cfg.timeout,
     error: undefined,
     // shared by every archive of the message
     totals: connection.transaction ? (connection.transaction.notes.attachment_totals ??= {}) : {},
@@ -559,13 +637,29 @@ export function compute_and_log_md5sum(connection, ctype, filename, stream) {
 }
 
 /**
+ * Windows saves `evil.exe.` as `evil.exe`, and bsdtar extracts `evil.exe/.` as `evil.exe`
+ *
+ * @param {string} name
+ * @returns {string} name without trailing dots and spaces, and the slashes before those
+ */
+function trim_name(name) {
+  let end = name.length
+  // a regular expression would take quadratic time. A final slash marks a directory.
+  while (end && (/[\s.]/.test(name[end - 1]) || (end < name.length && name[end - 1] === '/'))) end--
+  return name.slice(0, end)
+}
+
+/** @returns {string[]} the names, and those that some are saved as */
+const with_saved_names = (names) => names.concat(names.map(trim_name).filter((name, i) => name !== names[i]))
+
+/**
  * @param {string} filename
  * @returns {string} the lower-cased extension, or ''
  */
 export function file_extension(filename) {
   if (!filename) return ''
 
-  const ext_match = filename.match(/\.([^. ]+)$/)
+  const ext_match = trim_name(filename).match(/\.([^. ]+)$/)
   if (!ext_match || !ext_match[1]) return ''
 
   return ext_match[1].toLowerCase()
@@ -650,11 +744,11 @@ async function save_and_inspect(plugin, connection, filename, stream) {
 
   const tmpfiles = []
   try {
-    const { name, fd } = await plugin.createTmp()
-    tmpfiles.push([fd, name])
-    await save_stream(stream, name, save.signal)
+    const t = await plugin.createTmp()
+    tmpfiles.push(t)
+    await save_stream(stream, t.name, save.signal)
     save.signal.throwIfAborted()
-    await inspect_archive(plugin, connection, txn, filename, name)
+    await inspect_archive(plugin, connection, txn, filename, t.name)
   } catch (err) {
     const { message } = save.signal.reason ?? err
     if (save.signal.reason === DROPPED) connection.logdebug(plugin, message)
@@ -717,7 +811,7 @@ export function disallowed_extensions(txn) {
   for (const items of [txn.notes.attachment_files, txn.notes.attachment_archive_files]) {
     if (bad) continue
     if (!items || !Array.isArray(items)) continue
-    for (const extn of items) {
+    for (const extn of with_saved_names(items)) {
       if (!this.re.bad_extn.test(extn)) continue
       bad = extn.split('.').slice(0).pop()
       break
@@ -744,18 +838,67 @@ export function collect_ctypes(connection, body, out) {
   }
 }
 
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/g
+
+/** @returns {string[]} the parts of a header value between semicolons that aren't quoted */
+function split_params(value) {
+  const params = []
+  let quoted = false
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '"') quoted = !quoted
+    else if (value[i] === '\\' && quoted) i++
+    else if (value[i] === ';' && !quoted) {
+      params.push(value.slice(start, i))
+      start = i + 1
+    }
+  }
+  params.push(value.slice(start))
+  return quoted ? params.concat(value.split(';')) : params
+}
+
+/** @returns {string[]} every name in a MIME part's headers */
+function header_filenames(header) {
+  return (
+    ['content-disposition', 'content-type']
+      .flatMap((name) => header?.get_all(name) ?? [])
+      .map((value) => value.replace(/\r?\n/g, ''))
+      // mail clients differ in which one of several names they use, and libmime returns only one
+      .flatMap((value) => [value, ...split_params(value).map((param) => `x; ${param}`)])
+      .map((value) => libmime.parseHeaderValue(value, { stripComments: true }).params)
+      .flatMap(({ filename, name }) => [filename, name])
+      .filter(Boolean)
+      .map((name) => libmime.decodeWords(name).replace(CONTROL_CHARS, ''))
+  )
+}
+
+/**
+ * Haraka doesn't report an inline text part as an attachment, though it can have a file name.
+ *
+ * @param {any} body a MIME part; its children are walked too
+ * @param {Set<string>} out receives the file names in each part's headers
+ */
+export function collect_filenames(body, out) {
+  if (!body) return
+  for (const name of header_filenames(body.header)) out.add(name)
+  for (const child of body.children ?? []) this.collect_filenames(child, out)
+}
+
 export function check_attachments(next, connection) {
   const txn = connection?.transaction
   if (!txn) return next()
 
-  if (txn.notes.attachment_result) {
-    const result = txn.notes.attachment_result
-    return next(result[0], result[1])
-  }
+  const result = txn.notes.attachment_result
+  if (result?.[0] === DENY) return next(...result)
 
   const ctypes = txn.notes.attachment_ctypes
 
   this.collect_ctypes(connection, txn.body, ctypes)
+  const filenames = new Set(txn.notes.attachment_files)
+  this.collect_filenames(txn.body, filenames)
+
+  txn.notes.attachment_files = [...filenames]
 
   const bad_extn = this.disallowed_extensions(txn)
   if (bad_extn) {
@@ -768,20 +911,21 @@ export function check_attachments(next, connection) {
     return next(DENY, `Message contains unacceptable content type (${ctypes_result[0]})`)
   }
 
-  const files = txn.notes.attachment_files
+  const files = with_saved_names(txn.notes.attachment_files)
   const files_result = this.check_items_against_regexps(files, this.re.file)
   if (files_result) {
     connection.loginfo(this, `match file="${files_result[0]}" regexp=/${files_result[1]}/`)
     return next(DENY, `Message contains unacceptable attachment (${files_result[0]})`)
   }
 
-  const archive_files = txn.notes.attachment_archive_files
+  const archive_files = with_saved_names(txn.notes.attachment_archive_files)
   const archives_result = this.check_items_against_regexps(archive_files, this.re.archive)
   if (archives_result) {
     connection.loginfo(this, `match file="${archives_result[0]}" regexp=/${archives_result[1]}/`)
     return next(DENY, `Message contains unacceptable attachment (${archives_result[0]})`)
   }
 
+  if (result) return next(...result)
   next()
 }
 

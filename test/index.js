@@ -4,10 +4,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { describe, it, beforeEach } from 'node:test'
+import { gzipSync } from 'node:zlib'
 
 import * as constants from '@haraka/constants'
 import { makePlugin, makeConnection } from '@haraka/test-fixtures'
 import tmp from 'tmp'
+
+import { tar } from './tar.js'
 
 const attach = makePlugin('index')
 
@@ -44,6 +47,10 @@ describe('options_to_object', () => {
 })
 
 describe('options_to_object regression', () => {
+  it('accepts a leading dot or wildcard', () => {
+    assert.deepEqual(attach.options_to_object('.zip,*.tar'), { zip: true, tar: true })
+  })
+
   it('should split on all whitespace, not just the first', () => {
     const input = 'zip   gz   rar'
     const result = attach.options_to_object(input)
@@ -66,11 +73,33 @@ describe('load_disallowed_extns', () => {
     assert.ok(attach.re.bad_extn)
     assert.ok(attach.re.bad_extn.test('bad.dll'))
   })
+
+  it('accepts a leading dot or wildcard', () => {
+    for (const disallowed_extensions of ['.exe,.com', '*.exe *.com', 'exe;com', '.exe,,;']) {
+      attach.cfg = { main: { disallowed_extensions } }
+      attach.load_disallowed_extns()
+      assert.ok(attach.re.bad_extn.test('evil.exe'), disallowed_extensions)
+      assert.ok(!attach.re.bad_extn.test('evil.txt'), disallowed_extensions)
+      assert.ok(!attach.re.bad_extn.test('evil.'), disallowed_extensions)
+    }
+  })
+
+  it('skips only an invalid extension', () => {
+    const p = makePlugin('attachment', { register: false })
+    const errors = []
+    p.logerror = (msg) => errors.push(msg)
+    p.cfg = { main: { disallowed_extensions: 'c++,exe,(' } }
+    p.load_disallowed_extns()
+    assert.ok(p.re.bad_extn.test('evil.exe'))
+    assert.equal(errors.length, 2)
+  })
 })
 
 describe('file_extension', () => {
   it('returns a file extension from a filename', () => {
     assert.equal('ext', attach.file_extension('file.ext'))
+    assert.equal('exe', attach.file_extension('file.exe.'))
+    assert.equal('exe', attach.file_extension('file.exe . '))
   })
 
   it('returns empty string for no extension', () => {
@@ -257,6 +286,84 @@ describe('unarchive_recursive', () => {
     assert.equal(files.length, 1)
   })
 
+  const inspect_tar = (entries, keep) => {
+    const name = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'att-tar-')), 'outer.tar')
+    fs.writeFileSync(name, tar(entries).subarray(0, keep))
+    return plugin
+      .unarchive_recursive(connection, name, 'outer.tar')
+      .finally(() => fs.rmSync(path.dirname(name), { recursive: true }))
+  }
+  const evil = tar([['evil.exe', 'x']])
+
+  for (const [name, listed] of [
+    ['a[1].tar'],
+    ['a*?.tar'],
+    ['^a$.tar'],
+    ['d/-T.tar'],
+    ['отчет.tar'],
+    [Buffer.from('caf\xe9.tar', 'latin1'), 'caf\\351.tar'],
+    ['new\nline.tar', 'new\\nline.tar'],
+    ['back\\351.tar', 'back\\\\351.tar'],
+    ['a.tar '],
+    ['a.tar.'],
+    ['a.tar/.'],
+  ]) {
+    it(`opens a nested archive named ${JSON.stringify(String(name))}`, async () => {
+      if (!plugin.bsdtar_path) return
+      const files = await inspect_tar([
+        [name, evil],
+        [Buffer.from('caf\xe8.tar', 'latin1'), tar([['ok.txt', 'x']])],
+        ['a.tar/b.tar', tar([['ok.txt', 'x']])],
+      ])
+      assert.ok(files.includes(`outer.tar/${listed ?? name}/evil.exe`), files.join())
+    })
+  }
+
+  for (const [first, second] of [
+    ['a.tar', 'a.tar'],
+    ['d/a.tar', './d//a.tar'],
+    ['a.tar', 'a.tar/.'],
+    ['a.tar/.', 'a.tar'],
+  ]) {
+    it(`refuses nested archives named ${first} and ${second}`, async () => {
+      if (!plugin.bsdtar_path) return
+      const inspected = inspect_tar([
+        [first, evil],
+        [second, tar([['ok.txt', 'x']])],
+      ])
+      await assert.rejects(inspected, { refusal: 'Message contains nested archives with the same name' })
+    })
+  }
+
+  it('accepts other files with the same name', async () => {
+    if (!plugin.bsdtar_path) return
+    const files = await inspect_tar([
+      ['a.txt', 'x'],
+      ['a.txt', 'y'],
+    ])
+    assert.equal(files.length, 2)
+  })
+
+  it('reports the names in a truncated archive', async () => {
+    if (!plugin.bsdtar_path) return
+    const files = await inspect_tar(
+      [
+        ['evil.exe', 'x'],
+        ['b.txt', 'x'.repeat(5000)],
+      ],
+      2048,
+    )
+    assert.ok(files.includes('outer.tar/evil.exe'), files.join())
+  })
+
+  it('does not take a compressed text for a list of file names', async (t) => {
+    if (!plugin.bsdtar_path) return
+    const name = path.join(os.tmpdir(), `att-${process.pid}.txt.gz`)
+    t.after(() => fs.rmSync(name, { force: true }))
+    fs.writeFileSync(name, gzipSync('setup.exe\nnotes.txt\n'.repeat(2000)))
+    assert.deepEqual(await plugin.unarchive_recursive(connection, name, 'a.gz'), [])
+  })
+
   it('timeout', async () => {
     if (!plugin.bsdtar_path) return
     plugin.cfg.timeout = 0
@@ -411,6 +518,11 @@ describe('check_attachments', () => {
       txNotes: { attachment_ctypes: [], attachment_files: [], attachment_archive_files: [], ...notes },
     })
 
+  const header = (ctype) => ({
+    get: () => ctype,
+    get_all: (name) => (name === 'content-type' ? [ctype] : []),
+  })
+
   const run = (p, c) => new Promise((res) => p.check_attachments((...a) => res(a), c))
 
   it('no transaction -> next()', async () => {
@@ -421,6 +533,75 @@ describe('check_attachments', () => {
     const c = mkConn({ attachment_result: [constants.DENYSOFT, 'boom'] })
     assert.deepEqual(await run(mkPlugin(), c), [constants.DENYSOFT, 'boom'])
   })
+
+  for (const [notes, expected] of [
+    [{ attachment_files: ['evil.exe'] }, constants.DENY],
+    [{ attachment_archive_files: ['a.zip/evil.exe'] }, constants.DENY],
+    [{ attachment_files: ['ok.txt'] }, constants.DENYSOFT],
+  ]) {
+    it(`a temporary failure with ${JSON.stringify(notes)}`, async () => {
+      const p = mkPlugin({ bad_extn: /\.(exe)$/i })
+      const c = mkConn({ attachment_result: [constants.DENYSOFT, 'boom'], ...notes })
+      assert.equal((await run(p, c))[0], expected)
+    })
+  }
+
+  it('accepts a directory named like a disallowed file', async () => {
+    const c = mkConn({ attachment_archive_files: ['a.zip/example.com/', 'a.zip/example.com/./'] })
+    assert.deepEqual(await run(mkPlugin({ bad_extn: /\.(com)$/i }), c), [])
+  })
+
+  for (const name of ['evil.exe.', 'evil.exe ', 'evil.exe. .', 'evil.exe/.', 'evil.exe/./.']) {
+    it(`DENYs ${JSON.stringify(name)}`, async () => {
+      for (const re of [{ bad_extn: /\.(exe)$/i }, { file: [/\.exe$/] }]) {
+        assert.equal((await run(mkPlugin(re), mkConn({ attachment_files: [name] })))[0], constants.DENY)
+      }
+      for (const re of [{ bad_extn: /\.(exe)$/i }, { archive: [/\.exe$/] }]) {
+        const c = mkConn({ attachment_archive_files: [`a.zip/${name}`] })
+        assert.equal((await run(mkPlugin(re), c))[0], constants.DENY)
+      }
+    })
+  }
+
+  it('does not test the encoded form of a name', async () => {
+    const c = mkConn()
+    const value = 'inline; filename="=?utf-8?B?b2sudHh0?="; x="a; filename=b.exe"'
+    c.transaction.body = {
+      header: { get: () => 'text/plain', get_all: (key) => (key === 'content-type' ? [] : [value]) },
+    }
+    assert.deepEqual(await run(mkPlugin({ file: [/b2su|exe/i] }), c), [])
+    assert.deepEqual(c.transaction.notes.attachment_files, ['ok.txt'])
+  })
+
+  it('still tests a name as it was sent', async () => {
+    const c = mkConn({ attachment_files: ['evil.txt.'] })
+    assert.equal((await run(mkPlugin({ file: [/\.$/] }), c))[0], constants.DENY)
+  })
+
+  for (const [name, value] of [
+    ['content-type', 'text/plain; name="evil.exe"'],
+    ['content-disposition', 'inline; filename=evil.exe'],
+    ['content-disposition', 'inline; filename="ok.txt"; name="evil.exe"'],
+    ['content-disposition', "inline; filename*=utf-8''evil%2Eexe"],
+    ['content-disposition', 'inline; filename=ok.txt; filename=evil.exe'],
+    ['content-disposition', 'inline; filename=evil.exe; filename=ok.txt'],
+    ['content-disposition', "inline; filename=evil.exe; filename*=utf-8''ok.txt"],
+    ['content-disposition', "inline; filename*=utf-8''ok.txt; filename*=utf-8''evil.exe"],
+    ['content-disposition', 'inline; x="\\";"; filename=ok.txt; filename="evil.exe"'],
+    ['content-disposition', 'inline; x="; filename=evil.exe'],
+    ['content-disposition', 'inline; filename*0="evil."; filename*1="exe"'],
+    ['content-disposition', 'inline;\r\n filename="=?utf-8?B?ZXZpbC5leGU=?="'],
+  ]) {
+    it(`DENYs an inline text part with ${JSON.stringify(value)}`, async () => {
+      const c = mkConn()
+      c.transaction.body = {
+        header: header('multipart/mixed'),
+        children: [{ header: { get: () => 'text/plain', get_all: (key) => (key === name ? [value] : []) } }],
+      }
+      const [code] = await run(mkPlugin({ bad_extn: /\.(exe)$/i }), c)
+      assert.equal(code, constants.DENY)
+    })
+  }
 
   it('DENYs a disallowed file extension', async () => {
     const p = mkPlugin({ bad_extn: /\.(exe)$/i })
@@ -457,8 +638,8 @@ describe('check_attachments', () => {
     const p = mkPlugin({ ctype: [/application\/zip/] })
     const c = mkConn()
     c.transaction.body = {
-      header: { get: () => 'application/zip; charset=x' },
-      children: [{ header: { get: () => 'image/png' } }],
+      header: header('application/zip; charset=x'),
+      children: [{ header: header('image/png') }],
     }
     const [code] = await run(p, c)
     assert.equal(code, constants.DENY) // matched the body content-type
@@ -469,14 +650,14 @@ describe('check_attachments', () => {
     const c = mkConn()
     // multipart/mixed > multipart/alternative > multipart/related > [bad]
     c.transaction.body = {
-      header: { get: () => 'multipart/mixed' },
+      header: header('multipart/mixed'),
       children: [
         {
-          header: { get: () => 'multipart/alternative' },
+          header: header('multipart/alternative'),
           children: [
             {
-              header: { get: () => 'multipart/related' },
-              children: [{ header: { get: () => 'application/x-bad' } }],
+              header: header('multipart/related'),
+              children: [{ header: header('application/x-bad') }],
             },
           ],
         },
@@ -627,7 +808,7 @@ describe('start_attachment error paths', () => {
 
   it('tmp file creation failure DENYSOFTs without throwing', (t, done) => {
     const { p, c, notes } = setup()
-    t.mock.method(tmp, 'file', (cb) => cb(new Error('ENOSPC')))
+    t.mock.method(tmp, 'file', (_options, cb) => cb(new Error('ENOSPC')))
     notes.attachment_next = () => {
       assert.deepEqual(notes.attachment_result, [constants.DENYSOFT, 'ENOSPC'])
       assert.equal(notes.attachment_count, 0)

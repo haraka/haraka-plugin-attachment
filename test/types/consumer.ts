@@ -7,7 +7,7 @@ const match: [string, RegExp] | false = attachment.check_items_against_regexps([
 const ct: RegExp = attachment.re.ct
 const files: Promise<string[]> = attachment.unarchive_recursive({}, '/tmp/a.zip', 'a.zip')
 const bsdtar: Promise<string> = attachment.find_bsdtar_path()
-const tmpfile: Promise<{ name: string; fd: number }> = attachment.createTmp()
+const tmpfile: Promise<{ name: string }> = attachment.createTmp()
 
 const hooks: Array<(...args: any[]) => unknown> = [
   attachment.register,

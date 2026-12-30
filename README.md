@@ -8,7 +8,13 @@ This plugin allows you to reject messages based on Content-Type anywhere in the 
 
 The `ctype` regex rules are advisory: they match against the `Content-Type` headers the sender supplied, and a sender can lie. No magic-byte / file-signature inspection is performed. For hard blocking, prefer `disallowed_extensions` and the `attachment.filename.regex` / `attachment.archive.filename.regex` lists, which match on the actual filenames (including filenames discovered inside archives).
 
-Encrypted archives that contain encrypted sub-archives cannot be expanded and will cause the plugin to reject the message.
+Encrypted archives that contain encrypted sub-archives cannot be expanded and will cause the plugin to reject the message. So will an archive whose list of file names is encrypted, when `bsdtar` reports that. `bsdtar` doesn't always report the encryption of a RAR archive's contents, and then an archive nested in it is not inspected.
+
+Two nested archives with the same name cannot be told apart and will cause the plugin to reject the message.
+
+Only the file names that `bsdtar` can read in a damaged archive are checked.
+
+Haraka passes `text/*` and `message/*` parts to this plugin only when their disposition is `attachment`. The file names of other text parts are checked, but archives among them are not expanded. The parts inside a forwarded message (`message/rfc822`) are not checked.
 
 ## Requirements
 

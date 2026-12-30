@@ -24,17 +24,12 @@ describe('internal helper functions', () => {
     connection.loginfo = () => {}
   })
 
-  it('createTmp creates a temp file and returns fd/name', async () => {
+  it('createTmp creates a temp file that is not kept open', async () => {
     if (!plugin) throw new Error('plugin missing')
     const t = await plugin.createTmp()
-    assert.ok(t && t.name && typeof t.fd === 'number')
-    // file should exist
+    assert.equal(t.fd, undefined)
     assert.ok(fs.existsSync(t.name))
-    // cleanup
-    try {
-      fs.closeSync(t.fd)
-    } catch (ignore) {}
-    fs.unlinkSync(t.name)
+    await new Promise((resolve) => t.remove(resolve))
   })
 
   it('timedOutSpawn resolves output and detects timeouts', async () => {
@@ -135,6 +130,53 @@ describe('internal helper functions', () => {
     const ws = sink((_chunk, _enc, cb) => setTimeout(cb, 500, new Error('ENOSPC')))
     await print('console.log("hi")', ctx, ws)
     assert.equal(ctx.error.message, 'ENOSPC')
+  })
+
+  it(
+    'a crash of bsdtar is a failure, and keeps the names it listed',
+    { skip: process.platform === 'win32' && 'has no signals' },
+    async () => {
+      const ctx = {}
+      const crash = 'require("fs").writeSync(1, "evil.exe\\n"); process.kill(process.pid, "SIGKILL")'
+      await assert.rejects(print(crash, ctx, null), { output: 'evil.exe\n' })
+      assert.match(ctx.error.message, /SIGKILL/)
+    },
+  )
+
+  it('timedOutSpawn waits for the piped file when the command fails', async () => {
+    let written = false
+    const ws = sink((_chunk, _enc, cb) => setTimeout(() => cb(null, (written = true)), 200))
+    await assert.rejects(print('console.log("hi"); process.exitCode = 1', {}, ws), /error code: 1/)
+    assert.ok(written)
+  })
+
+  it('timedOutSpawn has only the time that is left', async () => {
+    const ctx = { deadline: Date.now() + 200 }
+    const started = Date.now()
+    await assert.rejects(print('setTimeout(() => {}, 9000)', ctx, null), /timed out/)
+    assert.ok(ctx.timeouted)
+    assert.ok(Date.now() - started < 5000)
+  })
+
+  for (const message of [
+    'a.zip: Incorrect passphrase',
+    'RAR encryption support unavailable.',
+    'Encryption is not supported',
+    'The archive header is encrypted, but currently not supported',
+    'a.rar: Reading encrypted data is not currently supported',
+    'Encrypted central directory is unsupported',
+  ]) {
+    it(`timedOutSpawn recognizes "${message}"`, async () => {
+      const ctx = {}
+      await print(`console.error(${JSON.stringify(message)})`, ctx, null)
+      assert.equal(ctx.encrypted, true)
+    })
+  }
+
+  it('timedOutSpawn does not take a file name for encryption', async () => {
+    const ctx = {}
+    await print('console.error("encrypted.zip: Truncated ZIP file")', ctx, null)
+    assert.equal(ctx.encrypted, undefined)
   })
 
   it('timedOutSpawn stops an endless listing', async () => {
@@ -299,19 +341,13 @@ describe('internal helper functions', () => {
     assert.ok(deleted)
   })
 
-  it('deleteTempFiles closes and removes temp files', (t, done) => {
-    const name = path.join(os.tmpdir(), `att-test-${Date.now()}`)
-    const fd = fs.openSync(name, 'w')
-    fs.writeSync(fd, 'x')
-
-    const ctx = { tmpfiles: [[fd, name]] }
-    connection.logdebug = (p, msg) => {
-      if (!String(msg).startsWith('deleted tempfile')) return
-      assert.equal(false, fs.existsSync(name))
-      done()
-    }
-
-    plugin.deleteTempFiles(plugin, connection, ctx)
+  it('deleteTempFiles removes temp files', async () => {
+    const tmpfile = await plugin.createTmp()
+    await new Promise((resolve) => {
+      connection.logdebug = (_p, msg) => String(msg).startsWith('deleted tempfile') && resolve()
+      plugin.deleteTempFiles(plugin, connection, { tmpfiles: [tmpfile] })
+    })
+    assert.equal(fs.existsSync(tmpfile.name), false)
   })
 
   it('listFiles honors max depth and sets depthExceeded', async () => {
