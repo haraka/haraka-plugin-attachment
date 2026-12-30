@@ -766,19 +766,22 @@ export function start_attachment(connection, ctype, filename, body, stream) {
 
   this.compute_and_log_md5sum(connection, ctype, filename, stream)
 
-  if (!filename) return
+  if (filename) connection.logdebug(this, `found attachment file: ${filename}`)
+  if (this.archives_disabled) return
 
-  connection.logdebug(this, `found attachment file: ${filename}`)
-  const file_ext = this.file_extension(filename)
-  if (this.archives_disabled || !this.isArchive(file_ext)) return
+  // Haraka passes only one of the names that the headers have
+  const archive_name = [filename, ...header_filenames(body?.header)].find((name) =>
+    this.isArchive(this.file_extension(name)),
+  )
+  if (!archive_name) return
 
-  connection.logdebug(this, `found ${file_ext} on archive list`)
+  connection.logdebug(this, `found ${this.file_extension(archive_name)} on archive list`)
   txn.notes.attachment_count++
 
   stream.connection = connection
   stream.pause()
 
-  save_and_inspect(this, connection, filename, stream).then(() => {
+  save_and_inspect(this, connection, archive_name, stream).then(() => {
     txn.notes.attachment_count--
     if (txn.notes.attachment_count === 0) txn.notes.attachment_next?.()
   })

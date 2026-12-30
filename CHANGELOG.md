@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - fix(security): don't hold temp files open
 - fix(security): ignore trailing dots and spaces in names
 - fix(security): check the names of inline text parts
+- fix(security): open an archive if any name is one
 - fix(security): accept .exe and *.exe as extensions
 - fix: a temporary failure no longer hides a refusal
 - fix: unpacking stops when timeout has passed

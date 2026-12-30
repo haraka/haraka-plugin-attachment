@@ -766,6 +766,44 @@ describe('start_attachment archive extraction', () => {
   })
 })
 
+describe('start_attachment with a name that Haraka did not pass on', () => {
+  beforeEach(_set_up)
+
+  for (const [name, passed, value] of [
+    ['content-disposition', 'ok.txt', 'attachment; filename=ok.txt; filename=a.tar'],
+    ['content-disposition', 'ok.txt', "attachment; filename=a.tar; filename*=utf-8''ok.txt"],
+    ['content-type', 'ok.txt', 'application/octet-stream; name=a.tar'],
+    ['content-type', undefined, 'application/octet-stream; name=a.tar'],
+  ]) {
+    it(`opens the archive in ${name}: ${value}, passed ${passed}`, async (t) => {
+      if (!plugin.bsdtar_path) return t.skip('bsdtar is not installed')
+      const { notes } = connection.transaction
+      Object.assign(notes, { attachment_count: 0, attachment_files: [], attachment_archive_files: [] })
+      connection.pause = () => {}
+      connection.resume = () => {}
+      plugin.compute_and_log_md5sum = () => {}
+
+      const body = { header: { get_all: (key) => (key === name ? [value] : []) } }
+      const stream = new PassThrough()
+      const ended = new Promise((resolve) => (notes.attachment_next = resolve))
+      plugin.start_attachment(connection, 'application/octet-stream', passed, body, stream)
+      assert.equal(notes.attachment_count, 1)
+      stream.end(tar([['evil.exe', 'x']]))
+      await ended
+      assert.deepEqual(notes.attachment_archive_files, ['a.tar/evil.exe'])
+    })
+  }
+
+  it('leaves an attachment without an archive name alone', () => {
+    const { notes } = connection.transaction
+    Object.assign(notes, { attachment_count: 0, attachment_files: [] })
+    plugin.compute_and_log_md5sum = () => {}
+    const body = { header: { get_all: () => ['attachment; filename=ok.txt; filename=b.txt'] } }
+    plugin.start_attachment(connection, 'text/plain', 'ok.txt', body, new PassThrough())
+    assert.equal(notes.attachment_count, 0)
+  })
+})
+
 describe('config & init branches', () => {
   it('hook_init_master disables archives when bsdtar is absent', (t, done) => {
     const p = makePlugin('attachment', { register: false })
